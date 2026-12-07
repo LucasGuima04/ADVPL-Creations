@@ -1,0 +1,256 @@
+#include "tlpp-core.th"
+#include "totvs.ch"
+
+/*/{Protheus.doc} FxSelPrazo
+Endpoint 1 da planilha Sellentt: Prazo de pagamento (SE4 -> /payment_term).
+
+term/day/installments/demand_entry saem das parcelas reais da Condicao()
+na data base, exceto nos tipos 3 (dias fixos do mes) e 4 (dia da semana):
+neles o vencimento real depende da data, entao o term e nominal, montado do
+E4_COND (1a parcela = carencia, demais +30 dias), para bater com a descricao
+e nao gerar PUT a cada troca de data (decisao do Lucas, 01/12/2026).
+Campos opcionais da SE4 (E4_MSBLQL, E4_FORMA) so entram se existirem.
+SE4 exclusiva (xFilial preenchido): o code leva a filial na frente.
+
+Pendentes de confirmacao com a Sellentt/SAFRA: billing_code (vai vazio),
+payment_type_code/name (E4_FORMA + SX5 tabela 24), demand_entry.
+
+@type Class
+@author Lucas
+@since 30/11/2026
+/*/
+Class FxSelPrazo From FxSelSync
+
+    Public Data lTemBlq   as Logical
+    Public Data lTemForma as Logical
+    Public Data lExclus   as Logical
+
+    Public Method New(cOrigem as Character) as Object
+    Public Method query() as Character
+    Public Method chave(cAli as Character) as Character
+    Public Method codigo(cAli as Character) as Character
+    Public Method escopoChave() as Character
+    Public Method montaJson(cAli as Character, cErro as Character) as Variant
+    Public Method calcParcelas(aVencto as Array, dBase as Date) as Json
+    Public Method diasNominais(cTipo as Character, cCond as Character) as Array
+
+EndClass
+
+/*/{Protheus.doc} New
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cOrigem, character, J=job M=manual
+@return Object, self
+/*/
+Method New(cOrigem as Character) as Object Class FxSelPrazo
+
+    Default cOrigem := "J"
+
+    _Super:New(cOrigem, "PAYMENT_TERM", "payment_term", 1)
+
+    DbSelectArea("SE4")
+    ::lTemBlq   := SE4->(FieldPos("E4_MSBLQL")) > 0
+    ::lTemForma := SE4->(FieldPos("E4_FORMA")) > 0
+    ::lExclus   := !Empty(xFilial("SE4"))
+
+Return Self
+
+/*/{Protheus.doc} query
+Condicoes da filial corrente, nao excluidas (bloqueadas entram, inativas).
+@type Method
+@author Lucas
+@since 30/11/2026
+@return Character, SQL
+/*/
+Method query() as Character Class FxSelPrazo
+
+    Local cCampos := "E4_FILIAL, E4_CODIGO, E4_DESCRI, E4_TIPO, E4_COND" as Character
+
+    If ::lTemBlq
+        cCampos += ", E4_MSBLQL"
+    EndIf
+
+    If ::lTemForma
+        cCampos += ", E4_FORMA"
+    EndIf
+
+Return "SELECT " + cCampos + " FROM " + RetSqlName("SE4") + ;
+       " WHERE E4_FILIAL = '" + xFilial("SE4") + "' AND D_E_L_E_T_ = ' '" + ;
+       " ORDER BY E4_CODIGO"
+
+/*/{Protheus.doc} chave
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cAli, character, alias da query
+@return Character, filial + codigo
+/*/
+Method chave(cAli as Character) as Character Class FxSelPrazo
+Return AllTrim((cAli)->E4_FILIAL + (cAli)->E4_CODIGO)
+
+/*/{Protheus.doc} codigo
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cAli, character, alias da query
+@return Character, code Sellentt
+/*/
+Method codigo(cAli as Character) as Character Class FxSelPrazo
+
+    If ::lExclus
+        Return AllTrim((cAli)->E4_FILIAL) + AllTrim((cAli)->E4_CODIGO)
+    EndIf
+
+Return AllTrim((cAli)->E4_CODIGO)
+
+/*/{Protheus.doc} escopoChave
+Com SE4 exclusiva a chave leva a filial na frente: so as chaves da filial
+corrente entram na inativacao de orfaos.
+@type Method
+@author Lucas
+@since 30/11/2026
+@return Character, filial da SE4 (vazio se compartilhada)
+/*/
+Method escopoChave() as Character Class FxSelPrazo
+Return AllTrim(xFilial("SE4"))
+
+/*/{Protheus.doc} montaJson
+JSON do POST/PUT /payment_term do registro corrente.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cAli, character, alias da query
+@param cErro, character, mensagem (por referencia)
+@return Variant, Json ou Nil
+/*/
+Method montaJson(cAli as Character, cErro as Character) as Variant Class FxSelPrazo
+
+    Local aVencto := {} as Array
+    Local aDias   := {} as Array
+    Local cCod    := AllTrim((cAli)->E4_CODIGO) as Character
+    Local cTipo   := AllTrim((cAli)->E4_TIPO) as Character
+    Local nI      := 0 as Numeric
+    Local cForma  := "" as Character
+    Local jObj    := Nil
+    Local jParc   := Nil
+    Local oErr    := Nil
+
+    cErro := ""
+
+    If cTipo $ "34" .And. !Empty(cTipo)
+        // Prazo nominal: nao depende da data base (ver cabecalho da classe).
+        aDias := ::diasNominais(cTipo, (cAli)->E4_COND)
+        If Len(aDias) == 0
+            cErro := "Condicao " + cCod + " tipo " + cTipo + " com E4_COND invalido: " + AllTrim((cAli)->E4_COND)
+        EndIf
+        For nI := 1 To Len(aDias)
+            aAdd(aVencto, {dDataBase + aDias[nI], 0})
+        Next nI
+    Else
+        Try
+            aVencto := Condicao(1000, (cAli)->E4_CODIGO, 0, dDataBase)
+        Catch oErr
+            cErro := "Condicao() falhou para " + cCod + ": " + oErr:Description
+        EndTry
+    EndIf
+
+    If Empty(cErro) .And. (ValType(aVencto) <> "A" .Or. Len(aVencto) == 0)
+        cErro := "Condicao " + cCod + " nao gerou parcelas (confira E4_TIPO/E4_COND)."
+    EndIf
+
+    If !Empty(cErro)
+        Return Nil
+    EndIf
+
+    jParc := ::calcParcelas(aVencto, dDataBase)
+
+    jObj := JsonObject():New()
+    jObj["code"]         := ::codigo(cAli)
+    jObj["description"]  := AllTrim((cAli)->E4_DESCRI)
+    jObj["term"]         := jParc["term"]
+    jObj["day"]          := jParc["day"]
+    jObj["installments"] := jParc["installments"]
+    jObj["is_active"]    := IIf(::lTemBlq .And. (cAli)->E4_MSBLQL == "1", "0", "1")
+    jObj["demand_entry"] := jParc["demand_entry"]
+    jObj["billing_code"] := ""
+
+    If ::lTemForma .And. !Empty((cAli)->E4_FORMA)
+        cForma := AllTrim((cAli)->E4_FORMA)
+        jObj["payment_type_code"] := cForma
+        jObj["payment_type_name"] := AllTrim(Posicione("SX5", 1, xFilial("SX5") + "24" + PadR(cForma, TamSX3("X5_CHAVE")[1]), "X5_DESCRI"))
+    EndIf
+
+Return jObj
+
+/*/{Protheus.doc} calcParcelas
+Dias de cada parcela em relacao a data base.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param aVencto, array, retorno da Condicao(): {{dVencto, nValor}, ...}
+@param dBase, date, data base usada na Condicao()
+@return Json, {term: "28/56", day: media arredondada, installments, demand_entry: 1 se a 1a parcela e no dia 0}
+/*/
+Method calcParcelas(aVencto as Array, dBase as Date) as Json Class FxSelPrazo
+
+    Local cTerm := "" as Character
+    Local nDias := 0 as Numeric
+    Local nSoma := 0 as Numeric
+    Local nI    := 0 as Numeric
+    Local jRet  := JsonObject():New()
+
+    For nI := 1 To Len(aVencto)
+        nDias := aVencto[nI][1] - dBase
+        cTerm += IIf(nI > 1, "/", "") + cValToChar(nDias)
+        nSoma += nDias
+    Next nI
+
+    jRet["term"]         := cTerm
+    jRet["installments"] := Len(aVencto)
+    jRet["day"]          := IIf(Len(aVencto) > 0, Round(nSoma / Len(aVencto), 0), 0)
+    jRet["demand_entry"] := IIf(Len(aVencto) > 0 .And. (aVencto[1][1] - dBase) == 0, 1, 0)
+
+Return jRet
+
+/*/{Protheus.doc} diasNominais
+Dias nominais das parcelas para condicoes tipo 3 e 4, lidos do E4_COND:
+1o elemento = numero de parcelas, 2o = carencia (dias da 1a parcela); as
+demais parcelas vem a cada 30 dias. O dia fixo do mes (tipo 3) e o dia da
+semana (tipo 4) nao entram: o vencimento real e calculado pelo Protheus no
+faturamento. Ex.: "4,28,1,2,3" -> {28, 58, 88, 118}; "1,45,4" -> {45}.
+@type Method
+@author Lucas
+@since 01/12/2026
+@param cTipo, character, E4_TIPO ("3" ou "4")
+@param cCond, character, E4_COND
+@return Array, dias de cada parcela; vazio se o E4_COND for invalido
+/*/
+Method diasNominais(cTipo as Character, cCond as Character) as Array Class FxSelPrazo
+
+    Local aRet   := {} as Array
+    Local aPart  := {} as Array
+    Local nParc  := 0 as Numeric
+    Local nCar   := 0 as Numeric
+    Local nI     := 0 as Numeric
+
+    If !(AllTrim(cTipo) $ "34") .Or. Empty(cTipo)
+        Return aRet
+    EndIf
+
+    aPart := StrTokArr(AllTrim(cCond), ",")
+    If Len(aPart) < 2
+        Return aRet
+    EndIf
+
+    nParc := Val(aPart[1])
+    nCar  := Val(aPart[2])
+    If nParc < 1 .Or. nCar < 0
+        Return aRet
+    EndIf
+
+    For nI := 1 To nParc
+        aAdd(aRet, nCar + ((nI - 1) * 30))
+    Next nI
+
+Return aRet

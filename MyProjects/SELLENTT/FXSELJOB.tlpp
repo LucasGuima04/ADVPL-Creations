@@ -1,0 +1,132 @@
+#include "tlpp-core.th"
+#include "totvs.ch"
+
+/*/{Protheus.doc} FXSELJOB
+Rotina do Schedule da integracao Sellentt: envia os cadastros na ordem da
+planilha (hoje: 1-Prazo de pagamento).
+
+Cadastro: Configurador > Schedule > Agendamentos, rotina FXSELJOB, na empresa
+e filial da SAFRA, no intervalo combinado. Tambem serve ao OnStart do
+appserver.ini (Main=U_FXSELJOB, Parm1=empresa, Parm2=filial).
+
+@type User Function
+@author Lucas
+@since 30/11/2026
+@param xPar1, variant, array {empresa, filial, ...} do Schedule ou a empresa
+@param xPar2, variant, a filial, quando xPar1 e a empresa
+@return Nil
+/*/
+User Function FXSELJOB(xPar1, xPar2)
+
+    Local cEmp   := "" as Character
+    Local cFil   := "" as Character
+    Local lAbriu := .F. as Logical
+
+    If Type("cEmpAnt") <> "C" .Or. Empty(cEmpAnt)
+
+        If ValType(xPar1) == "A" .And. Len(xPar1) >= 2
+            cEmp := AllTrim(cValToChar(xPar1[1]))
+            cFil := AllTrim(cValToChar(xPar1[2]))
+        ElseIf ValType(xPar1) == "C" .And. ValType(xPar2) == "C"
+            cEmp := AllTrim(xPar1)
+            cFil := AllTrim(xPar2)
+        EndIf
+
+        If Empty(cEmp) .Or. Empty(cFil)
+            FWLogMsg("ERROR", , "FXSELJOB", "FXSELJOB", , "90", ;
+                     "Job sem ambiente e sem empresa/filial nos parametros.", 0, 0, {})
+            Return
+        EndIf
+
+        RpcSetType(3)
+        RpcSetEnv(cEmp, cFil)
+        lAbriu := .T.
+    EndIf
+
+    U_FXSELSNC("J")
+
+    If lAbriu
+        RpcClearEnv()
+    EndIf
+
+Return
+
+/*/{Protheus.doc} FXSELSNC
+Executa a sincronizacao de todos os endpoints, uma execucao por empresa por
+vez (LockByName): job e botao do monitor nunca rodam juntos.
+@type User Function
+@author Lucas
+@since 30/11/2026
+@param cOrigem, character, J=job M=manual
+@return Character, resumo em texto
+/*/
+User Function FXSELSNC(cOrigem)
+
+    Local cTexto := "" as Character
+    Local cTrava := "FXSELSNC_" + cEmpAnt as Character
+    Local jRes   := Nil
+    Local oErr   := Nil
+    Local oSync  := Nil
+
+    Default cOrigem := "M"
+
+    If !LockByName(cTrava, .T., .F.)
+        cTexto := "Ja existe uma sincronizacao Sellentt em andamento. Aguarde e tente de novo."
+        FWLogMsg("WARN", , "FXSELJOB", "FXSELSNC", , "01", cTexto, 0, 0, {})
+        Return cTexto
+    EndIf
+
+    Try
+        oSync  := FxSelPrazo():New(cOrigem)
+        jRes   := oSync:sync()
+        cTexto += _SncTexto(jRes)
+        // Proximos endpoints entram aqui, na ordem da planilha, e so rodam
+        // se o anterior nao abortou por token (jRes["abortado"]).
+    Catch oErr
+        cTexto += "Erro inesperado na sincronizacao: " + oErr:Description + CRLF
+        FWLogMsg("ERROR", , "FXSELJOB", "FXSELSNC", , "99", cTexto, 0, 0, {})
+    EndTry
+
+    UnLockByName(cTrava, .T., .F.)
+
+    FWLogMsg("INFO", , "FXSELJOB", "FXSELSNC", , "02", cTexto, 0, 0, {})
+
+Return cTexto
+
+/*/{Protheus.doc} _SncTexto
+Uma linha de resumo por entidade.
+@type Static Function
+@author Lucas
+@since 30/11/2026
+@param jRes, json, resumo do sync
+@return Character, texto
+/*/
+Static Function _SncTexto(jRes)
+
+    Local cTxt := "" as Character
+
+    cTxt := jRes["entidade"] + ": " + ;
+            cValToChar(jRes["enviados"])   + " enviado(s), " + ;
+            cValToChar(jRes["iguais"])     + " sem alteracao, " + ;
+            cValToChar(jRes["inativados"]) + " inativado(s), " + ;
+            cValToChar(jRes["erros"])      + " erro(s)" + CRLF
+
+    If jRes["abortado"]
+        cTxt += "  " + jRes["mensagem"] + CRLF
+    EndIf
+
+Return cTxt
+
+/*/{Protheus.doc} SchedDef
+Definicao do FXSELJOB para o Schedule: processo, sem pergunta. Com o
+SchedDef, o Schedule abre o ambiente na empresa/filial do agendamento.
+@type Static Function
+@author Lucas
+@since 30/11/2026
+@return Array, {tipo, pergunta, alias, ordens, titulo}
+/*/
+Static Function SchedDef()
+
+    Local aParam := {"P", "PARAMDEF", "", {}, "Sellentt - sincronizacao de cadastros"} as Array
+
+Return aParam

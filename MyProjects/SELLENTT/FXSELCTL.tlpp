@@ -1,0 +1,284 @@
+#include "tlpp-core.th"
+#include "totvs.ch"
+
+/*/{Protheus.doc} FxSelCtl
+Acesso a ZS1 - vinculo entre a chave do Protheus e o id da Sellentt, com o
+hash do ultimo envio aceito. Uma instancia por entidade (PAYMENT_TERM...).
+
+Status: " "=vinculado sem envio, 1=sincronizado, 2=erro, 3=inativado.
+
+@type Class
+@author Lucas
+@since 30/11/2026
+/*/
+Class FxSelCtl
+
+    Public Data cEntidade as Character
+
+    Public Method New(cEntidade as Character) as Object
+    Public Method seekChave(cChave as Character) as Logical
+    Public Method seekId(cId as Character) as Logical
+    Public Method seekCode(cCode as Character) as Logical
+    Public Method existeAlgum() as Logical
+    Public Method vincula(cChave as Character, cCode as Character, cId as Character)
+    Public Method gravaOk(cChave as Character, cCode as Character, cId as Character, cHash as Character)
+    Public Method gravaErro(cChave as Character, cCode as Character, cMsg as Character)
+    Public Method gravaInativo(cChave as Character)
+    Public Method zeraHash(cChave as Character)
+    Public Method listaAtivos() as Array
+    Public Method exclui(cChave as Character)
+    Private Method prefixo() as Character
+    Private Method trava(cChave as Character) as Logical
+
+EndClass
+
+/*/{Protheus.doc} New
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cEntidade, character, entidade
+@return Object, self
+/*/
+Method New(cEntidade as Character) as Object Class FxSelCtl
+
+    ::cEntidade := AllTrim(cEntidade)
+    DbSelectArea("ZS1")
+
+Return Self
+
+/*/{Protheus.doc} prefixo
+Filial + entidade no tamanho do indice.
+@type Method
+@author Lucas
+@since 30/11/2026
+@return Character, prefixo de busca
+/*/
+Method prefixo() as Character Class FxSelCtl
+Return xFilial("ZS1") + PadR(::cEntidade, Len(ZS1->ZS1_ENTIDA))
+
+/*/{Protheus.doc} seekChave
+Posiciona pela chave do Protheus (indice 1).
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cChave, character, chave
+@return Logical, .T. se achou
+/*/
+Method seekChave(cChave as Character) as Logical Class FxSelCtl
+
+    ZS1->(DbSetOrder(1))
+
+Return ZS1->(DbSeek(::prefixo() + PadR(AllTrim(cChave), Len(ZS1->ZS1_CHAVE))))
+
+/*/{Protheus.doc} seekId
+Posiciona pelo id da Sellentt (indice 2) - usado para traduzir pedidos.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cId, character, id Sellentt
+@return Logical, .T. se achou
+/*/
+Method seekId(cId as Character) as Logical Class FxSelCtl
+
+    ZS1->(DbSetOrder(2))
+
+Return ZS1->(DbSeek(::prefixo() + PadR(AllTrim(cId), Len(ZS1->ZS1_IDSEL))))
+
+/*/{Protheus.doc} seekCode
+Posiciona pelo code enviado a Sellentt (indice 3).
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cCode, character, code
+@return Logical, .T. se achou
+/*/
+Method seekCode(cCode as Character) as Logical Class FxSelCtl
+
+    ZS1->(DbSetOrder(3))
+
+Return ZS1->(DbSeek(::prefixo() + PadR(AllTrim(cCode), Len(ZS1->ZS1_CODSEL))))
+
+/*/{Protheus.doc} existeAlgum
+Diz se ha algum vinculo gravado para a entidade.
+@type Method
+@author Lucas
+@since 30/11/2026
+@return Logical, .T. se ha
+/*/
+Method existeAlgum() as Logical Class FxSelCtl
+
+    ZS1->(DbSetOrder(1))
+
+Return ZS1->(DbSeek(::prefixo()))
+
+/*/{Protheus.doc} trava
+Posiciona (ou cria) o registro da chave e o deixa em RecLock.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cChave, character, chave
+@return Logical, .T. quando o registro e novo
+/*/
+Method trava(cChave as Character) as Logical Class FxSelCtl
+
+    Local lNovo := !::seekChave(cChave) as Logical
+
+    RecLock("ZS1", lNovo)
+
+    If lNovo
+        ZS1->ZS1_FILIAL := xFilial("ZS1")
+        ZS1->ZS1_ENTIDA := ::cEntidade
+        ZS1->ZS1_CHAVE  := AllTrim(cChave)
+    EndIf
+
+Return lNovo
+
+/*/{Protheus.doc} vincula
+Grava o vinculo achado no GET inicial. Hash vazio forca o PUT seguinte.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cChave, character, chave
+@param cCode, character, code
+@param cId, character, id Sellentt
+@return Nil
+/*/
+Method vincula(cChave as Character, cCode as Character, cId as Character) Class FxSelCtl
+
+    ::trava(cChave)
+        ZS1->ZS1_CODSEL := AllTrim(cCode)
+        ZS1->ZS1_IDSEL  := AllTrim(cId)
+        ZS1->ZS1_HASH   := ""
+        ZS1->ZS1_STATUS := " "
+        ZS1->ZS1_ULTMSG := ""
+    ZS1->(MsUnlock())
+
+Return
+
+/*/{Protheus.doc} gravaOk
+Envio aceito: grava hash, status 1 e data/hora. Id vazio mantem o anterior.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cChave, character, chave
+@param cCode, character, code
+@param cId, character, id Sellentt (vazio = manter)
+@param cHash, character, MD5 do JSON enviado
+@return Nil
+/*/
+Method gravaOk(cChave as Character, cCode as Character, cId as Character, cHash as Character) Class FxSelCtl
+
+    ::trava(cChave)
+        ZS1->ZS1_CODSEL := AllTrim(cCode)
+        If !Empty(cId)
+            ZS1->ZS1_IDSEL := AllTrim(cId)
+        EndIf
+        ZS1->ZS1_HASH   := cHash
+        ZS1->ZS1_STATUS := "1"
+        ZS1->ZS1_DTSINC := Date()
+        ZS1->ZS1_HRSINC := Time()
+        ZS1->ZS1_ULTMSG := ""
+    ZS1->(MsUnlock())
+
+Return
+
+/*/{Protheus.doc} gravaErro
+Envio recusado: status 2 e mensagem. O hash NAO muda - continua diferente do
+JSON atual e o registro e tentado de novo na proxima rodada.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cChave, character, chave
+@param cCode, character, code
+@param cMsg, character, mensagem
+@return Nil
+/*/
+Method gravaErro(cChave as Character, cCode as Character, cMsg as Character) Class FxSelCtl
+
+    ::trava(cChave)
+        ZS1->ZS1_CODSEL := AllTrim(cCode)
+        ZS1->ZS1_STATUS := "2"
+        ZS1->ZS1_ULTMSG := Left(cMsg, Len(ZS1->ZS1_ULTMSG))
+    ZS1->(MsUnlock())
+
+Return
+
+/*/{Protheus.doc} gravaInativo
+Registro que saiu do Protheus e foi inativado na Sellentt.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cChave, character, chave
+@return Nil
+/*/
+Method gravaInativo(cChave as Character) Class FxSelCtl
+
+    ::trava(cChave)
+        ZS1->ZS1_HASH   := ""
+        ZS1->ZS1_STATUS := "3"
+        ZS1->ZS1_DTSINC := Date()
+        ZS1->ZS1_HRSINC := Time()
+        ZS1->ZS1_ULTMSG := ""
+    ZS1->(MsUnlock())
+
+Return
+
+/*/{Protheus.doc} zeraHash
+Forca o reenvio do registro na proxima rodada (reprocessar do monitor).
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cChave, character, chave
+@return Nil
+/*/
+Method zeraHash(cChave as Character) Class FxSelCtl
+
+    If ::seekChave(cChave)
+        RecLock("ZS1", .F.)
+            ZS1->ZS1_HASH := ""
+        ZS1->(MsUnlock())
+    EndIf
+
+Return
+
+/*/{Protheus.doc} listaAtivos
+Vinculos da entidade que nao estao inativados.
+@type Method
+@author Lucas
+@since 30/11/2026
+@return Array, {{cChave, cCode, cId}, ...}
+/*/
+Method listaAtivos() as Array Class FxSelCtl
+
+    Local aRet  := {} as Array
+    Local cPref := ::prefixo() as Character
+
+    ZS1->(DbSetOrder(1))
+    ZS1->(DbSeek(cPref))
+
+    While !ZS1->(Eof()) .And. ZS1->(ZS1_FILIAL + ZS1_ENTIDA) == cPref
+        If ZS1->ZS1_STATUS <> "3"
+            aAdd(aRet, {AllTrim(ZS1->ZS1_CHAVE), AllTrim(ZS1->ZS1_CODSEL), AllTrim(ZS1->ZS1_IDSEL)})
+        EndIf
+        ZS1->(DbSkip())
+    EndDo
+
+Return aRet
+
+/*/{Protheus.doc} exclui
+Apaga o vinculo (uso nos testes).
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cChave, character, chave
+@return Nil
+/*/
+Method exclui(cChave as Character) Class FxSelCtl
+
+    If ::seekChave(cChave)
+        RecLock("ZS1", .F.)
+            ZS1->(DbDelete())
+        ZS1->(MsUnlock())
+    EndIf
+
+Return

@@ -1,0 +1,561 @@
+#include "tlpp-core.th"
+#include "totvs.ch"
+
+#define SEL_MAX_FALHAS 5
+#define SEL_LIMITE     100
+
+/*/{Protheus.doc} FxSelSync
+Motor de envio por diferenca Protheus -> Sellentt (classe base).
+
+Cada rodada (sync):
+  1. sem vinculo nenhum na ZS1 para a entidade: GET de lista e vincula por code;
+  2. le a origem (query da subclasse), monta o JSON e compara o MD5 com a ZS1:
+     novo -> POST; diferente -> PUT pelo id; igual -> nada;
+     POST 422 -> GET pelo code (se falhar, procura o code na lista remota); achou -> PUT; PUT 404 -> POST de novo;
+  3. vinculo cuja chave sumiu da origem -> PUT is_active=0 (nunca DELETE);
+     com 0 registros lidos na origem a inativacao e ignorada (nota no resumo).
+401 interrompe a rodada; 5 falhas seguidas de rede/500 tambem.
+
+Subclasse implementa: query, chave, codigo, montaJson.
+
+@type Class
+@author Lucas
+@since 30/11/2026
+/*/
+Class FxSelSync
+
+    Public Data oApi       as Object
+    Public Data oCtl       as Object
+    Public Data cEntidade  as Character
+    Public Data cRecurso   as Character
+    Public Data nEndpoint  as Numeric
+    Public Data nEnviados  as Numeric
+    Public Data nIguais    as Numeric
+    Public Data nErros     as Numeric
+    Public Data nInativos  as Numeric
+    Public Data nLidos     as Numeric
+    Public Data cNota      as Character
+    Public Data nFalhasSeg as Numeric
+    Public Data lAborta    as Logical
+    Public Data cMsgAborta as Character
+
+    Public Method New(cOrigem as Character, cEntidade as Character, cRecurso as Character, nEndpoint as Numeric) as Object
+    Public Method sync() as Json
+    Public Method hashJson(jObj as Json) as Character
+    Public Method query() as Character
+    Public Method chave(cAli as Character) as Character
+    Public Method codigo(cAli as Character) as Character
+    Public Method montaJson(cAli as Character, cErro as Character) as Variant
+    Public Method escopoChave() as Character
+    Protected Method vinculaInicial()
+    Protected Method enviaRegistro(cChave as Character, cCode as Character, jObj as Json)
+    Protected Method inativaOrfaos(jVistos as Json)
+    Protected Method trataResultado(jRes as Json, cChave as Character, cCode as Character, cHash as Character, cId as Character)
+    Protected Method avaliaAborta(jRes as Json)
+    Protected Method idDaResposta(jRes as Json) as Character
+    Protected Method codeDaResposta(jRes as Json) as Character
+    Protected Method resumo() as Json
+
+EndClass
+
+/*/{Protheus.doc} New
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cOrigem, character, J=job M=manual
+@param cEntidade, character, entidade (ZS1/ZS2)
+@param cRecurso, character, recurso da API
+@param nEndpoint, numeric, numero do endpoint na planilha (versao)
+@return Object, self
+/*/
+Method New(cOrigem as Character, cEntidade as Character, cRecurso as Character, nEndpoint as Numeric) as Object Class FxSelSync
+
+    ::oApi       := FxSelApi():New(cOrigem)
+    ::oCtl       := FxSelCtl():New(cEntidade)
+    ::cEntidade  := cEntidade
+    ::cRecurso   := cRecurso
+    ::nEndpoint  := nEndpoint
+    ::nEnviados  := 0
+    ::nIguais    := 0
+    ::nErros     := 0
+    ::nInativos  := 0
+    ::nLidos     := 0
+    ::cNota      := ""
+    ::nFalhasSeg := 0
+    ::lAborta    := .F.
+    ::cMsgAborta := ""
+
+Return Self
+
+/*/{Protheus.doc} query
+Gancho: SQL da origem. Implementar na subclasse.
+@type Method
+@author Lucas
+@since 30/11/2026
+@return Character, SQL
+/*/
+Method query() as Character Class FxSelSync
+Return ""
+
+/*/{Protheus.doc} chave
+Gancho: chave Protheus do registro corrente da query.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cAli, character, alias da query
+@return Character, chave
+/*/
+Method chave(cAli as Character) as Character Class FxSelSync
+Return ""
+
+/*/{Protheus.doc} codigo
+Gancho: code enviado a Sellentt para o registro corrente.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cAli, character, alias da query
+@return Character, code
+/*/
+Method codigo(cAli as Character) as Character Class FxSelSync
+Return ""
+
+/*/{Protheus.doc} montaJson
+Gancho: JSON do registro corrente. Nil + cErro quando nao da para montar.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cAli, character, alias da query
+@param cErro, character, mensagem (por referencia)
+@return Variant, Json ou Nil
+/*/
+Method montaJson(cAli as Character, cErro as Character) as Variant Class FxSelSync
+
+    cErro := "montaJson nao implementado para " + ::cEntidade
+
+Return Nil
+
+/*/{Protheus.doc} escopoChave
+Gancho: prefixo das chaves Protheus que pertencem a filial corrente. A ZS1 e
+compartilhada; com origem exclusiva, a inativacao de orfaos so pode tocar as
+chaves da propria filial. Vazio = sem filtro.
+@type Method
+@author Lucas
+@since 30/11/2026
+@return Character, prefixo da chave ou vazio
+/*/
+Method escopoChave() as Character Class FxSelSync
+Return ""
+
+/*/{Protheus.doc} hashJson
+MD5 hexa do JSON com as chaves em ordem alfabetica - nao depende da ordem em
+que a subclasse montou o objeto.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param jObj, json, objeto
+@return Character, MD5 (32 posicoes)
+/*/
+Method hashJson(jObj as Json) as Character Class FxSelSync
+
+    Local aNomes := jObj:GetNames() as Array
+    Local cTexto := "" as Character
+    Local nI     := 0 as Numeric
+
+    aSort(aNomes)
+
+    For nI := 1 To Len(aNomes)
+        cTexto += aNomes[nI] + "=" + cValToChar(jObj[aNomes[nI]]) + ";"
+    Next nI
+
+Return MD5(cTexto, 2)
+
+/*/{Protheus.doc} sync
+Executa uma rodada completa da entidade.
+@type Method
+@author Lucas
+@since 30/11/2026
+@return Json, resumo
+/*/
+Method sync() as Json Class FxSelSync
+
+    Local cAli    := "" as Character
+    Local cChave  := "" as Character
+    Local cCode   := "" as Character
+    Local cErro   := "" as Character
+    Local jVistos := JsonObject():New()
+    Local jObj    := Nil
+
+    // Reinicia o estado: a mesma instancia pode rodar mais de uma rodada
+    ::nEnviados  := 0
+    ::nIguais    := 0
+    ::nErros     := 0
+    ::nInativos  := 0
+    ::nLidos     := 0
+    ::cNota      := ""
+    ::nFalhasSeg := 0
+    ::lAborta    := .F.
+    ::cMsgAborta := ""
+
+    If !::oCtl:existeAlgum()
+        ::vinculaInicial()
+    EndIf
+
+    If ::lAborta
+        Return ::resumo()
+    EndIf
+
+    cAli := GetNextAlias()
+    DBUseArea(.T., "TOPCONN", TCGenQry(,, ChangeQuery(::query())), cAli, .F., .T.)
+
+    While !(cAli)->(Eof()) .And. !::lAborta
+
+        ::nLidos++
+        cChave := ::chave(cAli)
+        cCode  := ::codigo(cAli)
+        cErro  := ""
+        jVistos[cChave] := .T.
+
+        jObj := ::montaJson(cAli, @cErro)
+
+        If ValType(jObj) <> "J"
+            ::oCtl:gravaErro(cChave, cCode, cErro)
+            ::oApi:logLocal(::cEntidade, cChave, cErro)
+            ::nErros++
+        Else
+            ::enviaRegistro(cChave, cCode, jObj)
+        EndIf
+
+        (cAli)->(DbSkip())
+    EndDo
+
+    (cAli)->(DbCloseArea())
+
+    If !::lAborta
+        If ::nLidos == 0
+            ::cNota := "Nenhum registro lido na origem; inativacao ignorada"
+        Else
+            ::inativaOrfaos(jVistos)
+        EndIf
+    EndIf
+
+Return ::resumo()
+
+/*/{Protheus.doc} vinculaInicial
+Primeira rodada da entidade: vincula o que ja existe na Sellentt pelo code,
+para nao duplicar cadastro feito no painel ou em testes. So age quando o
+getAll devolve ok .T. (lista completa e confiavel); com ok .F. (erro, resposta
+sem data[] ou limite de paginas) nao vincula nada e o POST com 422 cai na busca
+pelo code.
+@type Method
+@author Lucas
+@since 30/11/2026
+@return Nil
+/*/
+Method vinculaInicial() Class FxSelSync
+
+    Local aItens := {} as Array
+    Local cAli   := "" as Character
+    Local cCode  := "" as Character
+    Local nI     := 0 as Numeric
+    Local jMapa  := JsonObject():New()
+    Local jRes   := Nil
+
+    jRes := ::oApi:getAll(::oApi:path(::nEndpoint, ::cRecurso), SEL_LIMITE, ::cEntidade)
+
+    If !jRes["ok"]
+        // Sem a lista, segue sem vinculo: o POST com 422 cai na busca pelo code.
+        ::avaliaAborta(jRes)
+        Return
+    EndIf
+
+    cAli := GetNextAlias()
+    DBUseArea(.T., "TOPCONN", TCGenQry(,, ChangeQuery(::query())), cAli, .F., .T.)
+    While !(cAli)->(Eof())
+        jMapa[::codigo(cAli)] := ::chave(cAli)
+        (cAli)->(DbSkip())
+    EndDo
+    (cAli)->(DbCloseArea())
+
+    aItens := jRes["itens"]
+    For nI := 1 To Len(aItens)
+        cCode := AllTrim(cValToChar(aItens[nI]["code"]))
+        If !Empty(cCode) .And. ValType(jMapa[cCode]) == "C"
+            ::oCtl:vincula(jMapa[cCode], cCode, cValToChar(aItens[nI]["id"]))
+        EndIf
+    Next nI
+
+Return
+
+/*/{Protheus.doc} enviaRegistro
+Decide e executa POST/PUT de um registro. No POST 422 tenta o GET pelo code;
+se o GET falhar, vier sem id ou com outro code, procura o code na lista remota
+(getAll) e, achando o mesmo code, vincula e faz PUT; senao mantem o erro 422.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cChave, character, chave Protheus
+@param cCode, character, code Sellentt
+@param jObj, json, objeto montado pela subclasse
+@return Nil
+/*/
+Method enviaRegistro(cChave as Character, cCode as Character, jObj as Json) Class FxSelSync
+
+    Local cHash := ::hashJson(jObj) as Character
+    Local cBody := jObj:toJson() as Character
+    Local cPath := ::oApi:path(::nEndpoint, ::cRecurso) as Character
+    Local cId   := "" as Character
+    Local aLst  := {} as Array
+    Local nI    := 0 as Numeric
+    Local jRes  := Nil
+    Local jGet  := Nil
+    Local jLst  := Nil
+
+    If ::oCtl:seekChave(cChave)
+
+        If AllTrim(ZS1->ZS1_HASH) == cHash .And. ZS1->ZS1_STATUS == "1"
+            ::nIguais++
+            Return
+        EndIf
+
+        cId := AllTrim(ZS1->ZS1_IDSEL)
+
+        If !Empty(cId)
+            jRes := ::oApi:put(cPath + "/" + cId, cBody, ::cEntidade, cChave)
+            If jRes["http"] <> 404
+                ::trataResultado(jRes, cChave, cCode, cHash, cId)
+                Return
+            EndIf
+            // 404: apagado no painel da Sellentt - recria pelo POST
+            cId := ""
+        EndIf
+    EndIf
+
+    jRes := ::oApi:post(cPath, cBody, ::cEntidade, cChave)
+
+    If jRes["http"] == 422
+        // Pode ser code ja cadastrado na Sellentt: procura pelo code. O caminho
+        // aceita {id|code}: so segue se o registro achado tem o MESMO code enviado;
+        // senao mantem o erro 422 original e nao faz PUT.
+        jGet := ::oApi:get(cPath + "/" + cCode, "", ::cEntidade, cChave)
+        cId  := ::idDaResposta(jGet)
+        If jGet["ok"] .And. !Empty(cId) .And. ::codeDaResposta(jGet) == AllTrim(cCode)
+            ::oCtl:vincula(cChave, cCode, cId)
+            jRes := ::oApi:put(cPath + "/" + cId, cBody, ::cEntidade, cChave)
+        Else
+            // GET sem resultado util: procura o code na lista remota
+            cId  := ""
+            jLst := ::oApi:getAll(cPath, SEL_LIMITE, ::cEntidade)
+            If jLst["ok"]
+                aLst := jLst["itens"]
+                For nI := 1 To Len(aLst)
+                    If ValType(aLst[nI]) == "J" .And. AllTrim(cValToChar(aLst[nI]["code"])) == AllTrim(cCode)
+                        cId := AllTrim(cValToChar(aLst[nI]["id"]))
+                        Exit
+                    EndIf
+                Next nI
+                If !Empty(cId)
+                    ::oCtl:vincula(cChave, cCode, cId)
+                    jRes := ::oApi:put(cPath + "/" + cId, cBody, ::cEntidade, cChave)
+                EndIf
+            EndIf
+        EndIf
+    Else
+        cId := ::idDaResposta(jRes)
+    EndIf
+
+    ::trataResultado(jRes, cChave, cCode, cHash, cId)
+
+Return
+
+/*/{Protheus.doc} trataResultado
+Grava o resultado do envio na ZS1 e atualiza os contadores.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param jRes, json, resultado padrao
+@param cChave, character, chave
+@param cCode, character, code
+@param cHash, character, MD5 do JSON enviado
+@param cId, character, id Sellentt
+@return Nil
+/*/
+Method trataResultado(jRes as Json, cChave as Character, cCode as Character, cHash as Character, cId as Character) Class FxSelSync
+
+    If jRes["ok"] .And. Empty(cId)
+        ::oCtl:gravaErro(cChave, cCode, "Sellentt aceitou mas nao devolveu o id do registro.")
+        ::nErros++
+        Return
+    EndIf
+
+    If jRes["ok"]
+        ::oCtl:gravaOk(cChave, cCode, cId, cHash)
+        ::nEnviados++
+        ::nFalhasSeg := 0
+        Return
+    EndIf
+
+    ::oCtl:gravaErro(cChave, cCode, jRes["msg"])
+    ::nErros++
+    ::avaliaAborta(jRes)
+
+Return
+
+/*/{Protheus.doc} avaliaAborta
+401 interrompe a rodada; rede/5xx contam falhas seguidas.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param jRes, json, resultado padrao
+@return Nil
+/*/
+Method avaliaAborta(jRes as Json) Class FxSelSync
+
+    If jRes["http"] == 401
+        ::lAborta    := .T.
+        ::cMsgAborta := "Token recusado pela Sellentt (HTTP 401). Rodada interrompida: " + jRes["msg"]
+        Return
+    EndIf
+
+    If jRes["http"] == 0 .Or. jRes["http"] >= 500
+        ::nFalhasSeg++
+        If ::nFalhasSeg >= SEL_MAX_FALHAS
+            ::lAborta    := .T.
+            ::cMsgAborta := cValToChar(SEL_MAX_FALHAS) + " falhas seguidas de comunicacao. Rodada interrompida: " + jRes["msg"]
+        EndIf
+    Else
+        ::nFalhasSeg := 0
+    EndIf
+
+Return
+
+/*/{Protheus.doc} inativaOrfaos
+Vinculos cuja chave nao apareceu na origem: PUT is_active=0.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param jVistos, json, chaves lidas na rodada
+@return Nil
+/*/
+Method inativaOrfaos(jVistos as Json) Class FxSelSync
+
+    Local aAtivos := ::oCtl:listaAtivos() as Array
+    Local cPath   := ::oApi:path(::nEndpoint, ::cRecurso) as Character
+    Local cEscopo := ::escopoChave() as Character
+    Local nI      := 0 as Numeric
+    Local jBody   := Nil
+    Local jRes    := Nil
+
+    For nI := 1 To Len(aAtivos)
+
+        If ::lAborta
+            Exit
+        EndIf
+
+        // Chave de outra filial (ZS1 compartilhada): nao e orfa desta rodada
+        If !Empty(cEscopo) .And. !(Left(aAtivos[nI][1], Len(cEscopo)) == cEscopo)
+            Loop
+        EndIf
+
+        If ValType(jVistos[aAtivos[nI][1]]) == "L"
+            Loop
+        EndIf
+
+        // Nunca chegou a existir na Sellentt: so marca inativo
+        If Empty(aAtivos[nI][3])
+            ::oCtl:gravaInativo(aAtivos[nI][1])
+            Loop
+        EndIf
+
+        jBody := JsonObject():New()
+        jBody["is_active"] := "0"
+        jRes := ::oApi:put(cPath + "/" + aAtivos[nI][3], jBody:toJson(), ::cEntidade, aAtivos[nI][1])
+
+        If jRes["ok"] .Or. jRes["http"] == 404
+            ::oCtl:gravaInativo(aAtivos[nI][1])
+            ::nInativos++
+        Else
+            ::oCtl:gravaErro(aAtivos[nI][1], aAtivos[nI][2], jRes["msg"])
+            ::nErros++
+            ::avaliaAborta(jRes)
+        EndIf
+    Next nI
+
+Return
+
+/*/{Protheus.doc} idDaResposta
+Id do registro na resposta: data[1].id (POST/PUT) ou data.id (GET unitario).
+@type Method
+@author Lucas
+@since 30/11/2026
+@param jRes, json, resultado padrao
+@return Character, id ou vazio
+/*/
+Method idDaResposta(jRes as Json) as Character Class FxSelSync
+
+    Local xData := Nil
+
+    If ValType(jRes["body"]) <> "J"
+        Return ""
+    EndIf
+
+    xData := jRes["body"]["data"]
+
+    If ValType(xData) == "A" .And. Len(xData) > 0
+        xData := xData[1]
+    EndIf
+
+    If ValType(xData) == "J" .And. xData["id"] <> Nil
+        Return AllTrim(cValToChar(xData["id"]))
+    EndIf
+
+Return ""
+
+/*/{Protheus.doc} codeDaResposta
+Code do registro na resposta, achado como idDaResposta: data[1] quando data e
+array, senao data.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param jRes, json, resultado padrao
+@return Character, code ou vazio
+/*/
+Method codeDaResposta(jRes as Json) as Character Class FxSelSync
+
+    Local xData := Nil
+
+    If ValType(jRes["body"]) <> "J"
+        Return ""
+    EndIf
+
+    xData := jRes["body"]["data"]
+
+    If ValType(xData) == "A" .And. Len(xData) > 0
+        xData := xData[1]
+    EndIf
+
+    If ValType(xData) == "J" .And. xData["code"] <> Nil
+        Return AllTrim(cValToChar(xData["code"]))
+    EndIf
+
+Return ""
+
+/*/{Protheus.doc} resumo
+Resumo da rodada.
+@type Method
+@author Lucas
+@since 30/11/2026
+@return Json, resumo
+/*/
+Method resumo() as Json Class FxSelSync
+
+    Local jRes := JsonObject():New()
+
+    jRes["entidade"]   := ::cEntidade
+    jRes["enviados"]   := ::nEnviados
+    jRes["iguais"]     := ::nIguais
+    jRes["erros"]      := ::nErros
+    jRes["inativados"] := ::nInativos
+    jRes["abortado"]   := ::lAborta
+    jRes["mensagem"]   := ::cMsgAborta + IIf(!Empty(::cNota), IIf(!Empty(::cMsgAborta), " | ", "") + ::cNota, "")
+
+Return jRes

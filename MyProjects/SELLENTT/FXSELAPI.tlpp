@@ -1,0 +1,561 @@
+#include "tlpp-core.th"
+#include "totvs.ch"
+
+#define SEL_LOG_MAX 30000
+#define SEL_UA      "Sellentt-Protheus/1.0"
+#define SEL_PAG_MAX 500
+
+/*/{Protheus.doc} FxSelApi
+Cliente HTTP da API Sellentt (forca de vendas) - integracao SAFRA.
+
+So conversa HTTP: nao conhece tabela de negocio. Cada chamada e gravada na
+ZS2 (metodo, caminho, JSON enviado/recebido, status HTTP, mensagem).
+URL base, token, versao e timeout vem do SX6 (MV_FXSURL, MV_FXSTOK,
+MV_FXSTO2 = continuacao do token quando maior que 250 posicoes,
+MV_FXSVER, MV_FXSTMO; versao por endpoint em MV_FXSVnn, opcional).
+
+@type Class
+@author Lucas
+@since 30/11/2026
+/*/
+Class FxSelApi
+
+    Public Data cHost    as Character
+    Public Data cBase    as Character
+    Public Data cToken   as Character
+    Public Data cVersao  as Character
+    Public Data nTimeOut as Numeric
+    Public Data cOrigem  as Character
+
+    Public Method New(cOrigem as Character) as Object
+    Public Method path(nEndpoint as Numeric, cRecurso as Character) as Character
+    Public Method get(cPath as Character, cQuery as Character, cEnt as Character, cChave as Character) as Json
+    Public Method getAll(cPath as Character, nLimite as Numeric, cEnt as Character) as Json
+    Public Method post(cPath as Character, cBody as Character, cEnt as Character, cChave as Character) as Json
+    Public Method put(cPath as Character, cBody as Character, cEnt as Character, cChave as Character) as Json
+    Public Method msgErro(nHttp as Numeric, jBody as Variant) as Character
+    Public Method logLocal(cEnt as Character, cChave as Character, cMsg as Character)
+    Private Method execHttp(cMetodo as Character, cPath as Character, cQuery as Character, cBody as Character, cEnt as Character, cChave as Character) as Json
+    Private Method header() as Array
+    Private Method gravaLog(cMetodo as Character, cPath as Character, cBody as Character, jRes as Json, cEnt as Character, cChave as Character)
+
+EndClass
+
+/*/{Protheus.doc} New
+Le os parametros e separa host e caminho base da MV_FXSURL (o FWRest recebe so
+esquema + host no New; o "/api" vai no SetPath).
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cOrigem, character, J=job M=manual
+@return Object, self
+/*/
+Method New(cOrigem as Character) as Object Class FxSelApi
+
+    Local cUrl   := "" as Character
+    Local cResto := "" as Character
+    Local nEsq   := 0 as Numeric
+    Local nPos   := 0 as Numeric
+    Local xTmo
+
+    Default cOrigem := "J"
+
+    cUrl := AllTrim(SuperGetMV("MV_FXSURL", .F., "https://api.sellentt.com.br/api"))
+
+    If Right(cUrl, 1) == "/"
+        cUrl := Left(cUrl, Len(cUrl) - 1)
+    EndIf
+
+    nEsq   := At("://", cUrl)
+    cResto := SubStr(cUrl, nEsq + 3)
+    nPos   := At("/", cResto)
+
+    If nPos > 0
+        ::cHost := Left(cUrl, nEsq + 2) + Left(cResto, nPos - 1)
+        ::cBase := SubStr(cResto, nPos)
+    Else
+        ::cHost := cUrl
+        ::cBase := ""
+    EndIf
+
+    xTmo := SuperGetMV("MV_FXSTMO", .F., 60)
+    If ValType(xTmo) == "C"
+        xTmo := Val(xTmo)
+    EndIf
+
+    ::cToken   := AllTrim(SuperGetMV("MV_FXSTOK", .F., "")) + AllTrim(SuperGetMV("MV_FXSTO2", .F., ""))
+    ::cVersao  := AllTrim(SuperGetMV("MV_FXSVER", .F., "v1"))
+    ::nTimeOut := IIf(xTmo > 0, xTmo, 60)
+    ::cOrigem  := cOrigem
+
+Return Self
+
+/*/{Protheus.doc} path
+Caminho do recurso com a versao do endpoint (MV_FXSVnn; vazio = MV_FXSVER).
+@type Method
+@author Lucas
+@since 30/11/2026
+@param nEndpoint, numeric, numero do endpoint na planilha da Sellentt
+@param cRecurso, character, recurso da API (ex.: payment_term)
+@return Character, ex.: /api/v1/payment_term
+/*/
+Method path(nEndpoint as Numeric, cRecurso as Character) as Character Class FxSelApi
+
+    Local cVerEp := "" as Character
+
+    cVerEp := AllTrim(SuperGetMV("MV_FXSV" + StrZero(nEndpoint, 2), .F., ""))
+
+    If Empty(cVerEp)
+        cVerEp := ::cVersao
+    EndIf
+
+Return ::cBase + "/" + cVerEp + "/" + cRecurso
+
+/*/{Protheus.doc} get
+GET unitario ou de lista (uma pagina).
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cPath, character, caminho
+@param cQuery, character, query string sem "?"
+@param cEnt, character, entidade (log)
+@param cChave, character, chave Protheus (log)
+@return Json, resultado padrao
+/*/
+Method get(cPath as Character, cQuery as Character, cEnt as Character, cChave as Character) as Json Class FxSelApi
+Return ::execHttp("GET", cPath, cQuery, "", cEnt, cChave)
+
+/*/{Protheus.doc} post
+POST com corpo JSON.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cPath, character, caminho
+@param cBody, character, JSON
+@param cEnt, character, entidade (log)
+@param cChave, character, chave Protheus (log)
+@return Json, resultado padrao
+/*/
+Method post(cPath as Character, cBody as Character, cEnt as Character, cChave as Character) as Json Class FxSelApi
+Return ::execHttp("POST", cPath, "", cBody, cEnt, cChave)
+
+/*/{Protheus.doc} put
+PUT com corpo JSON.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cPath, character, caminho
+@param cBody, character, JSON
+@param cEnt, character, entidade (log)
+@param cChave, character, chave Protheus (log)
+@return Json, resultado padrao
+/*/
+Method put(cPath as Character, cBody as Character, cEnt as Character, cChave as Character) as Json Class FxSelApi
+Return ::execHttp("PUT", cPath, "", cBody, cEnt, cChave)
+
+/*/{Protheus.doc} getAll
+GET de lista percorrendo as paginas (page/limit). Para quando a pagina vem
+vazia, menor que o limite, ou repetida (API que ignora o page). Teto de
+SEL_PAG_MAX paginas: ao atingi-lo, ok .F. com msg "Limite de paginas atingido".
+Corpo sem a chave data, ou data que nao e array, devolve ok .F. com msg
+"Resposta sem data[]" (os itens ja lidos continuam em ["itens"]). Lista vazia
+so e legitima quando data existe e vem vazio. nLimite Nil ou <= 0 vira 100.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cPath, character, caminho
+@param nLimite, numeric, itens por pagina
+@param cEnt, character, entidade (log)
+@return Json, resultado padrao + ["itens"]
+/*/
+Method getAll(cPath as Character, nLimite as Numeric, cEnt as Character) as Json Class FxSelApi
+
+    Local aItens   := {} as Array
+    Local cPrim    := "" as Character
+    Local cPrimAnt := "" as Character
+    Local nPag     := 1 as Numeric
+    Local nI       := 0 as Numeric
+    Local jPag     := Nil
+    Local xData    := Nil
+
+    If ValType(nLimite) <> "N"
+        nLimite := 100
+    EndIf
+    If nLimite <= 0
+        nLimite := 100
+    EndIf
+
+    While nPag <= SEL_PAG_MAX
+
+        jPag := ::execHttp("GET", cPath, "page=" + cValToChar(nPag) + "&limit=" + cValToChar(nLimite), "", cEnt, "")
+
+        If !jPag["ok"]
+            jPag["itens"] := aItens
+            Return jPag
+        EndIf
+
+        xData := Nil
+        If ValType(jPag["body"]) == "J"
+            xData := jPag["body"]["data"]
+        EndIf
+
+        If ValType(xData) <> "A"
+            jPag["ok"]    := .F.
+            jPag["msg"]   := "Resposta sem data[]"
+            jPag["itens"] := aItens
+            Return jPag
+        EndIf
+
+        If Len(xData) == 0
+            Exit
+        EndIf
+
+        cPrim := cValToChar(xData[1]["id"])
+        If cPrim == cPrimAnt
+            Exit
+        EndIf
+        cPrimAnt := cPrim
+
+        For nI := 1 To Len(xData)
+            aAdd(aItens, xData[nI])
+        Next nI
+
+        If Len(xData) < nLimite
+            Exit
+        EndIf
+
+        nPag++
+    EndDo
+
+    If nPag > SEL_PAG_MAX
+        jPag["ok"]  := .F.
+        jPag["msg"] := "Limite de paginas atingido"
+    EndIf
+
+    jPag["itens"] := aItens
+
+Return jPag
+
+/*/{Protheus.doc} msgErro
+Mensagem legivel de uma resposta de erro: HTTP, "error"/"message" e a lista
+invalid_fields do 422. Valores que nao sao texto (Json, array, numero, data)
+sao convertidos sem erro de runtime (ver _SelTxt).
+@type Method
+@author Lucas
+@since 30/11/2026
+@param nHttp, numeric, status HTTP
+@param jBody, variant, corpo (Json) ou Nil
+@return Character, mensagem
+/*/
+Method msgErro(nHttp as Numeric, jBody as Variant) as Character Class FxSelApi
+
+    Local aNomes := {} as Array
+    Local cMsg   := "HTTP " + cValToChar(nHttp) as Character
+    Local cTxt   := "" as Character
+    Local nI     := 0 as Numeric
+    Local jInv   := Nil
+
+    If ValType(jBody) <> "J"
+        Return cMsg
+    EndIf
+
+    cTxt := _SelTxt(jBody["error"])
+    If !Empty(cTxt)
+        cMsg += " - " + cTxt
+    EndIf
+
+    cTxt := _SelTxt(jBody["message"])
+    If !Empty(cTxt)
+        cMsg += " - " + cTxt
+    EndIf
+
+    jInv := jBody["invalid_fields"]
+    If ValType(jInv) == "J"
+        aNomes := jInv:GetNames()
+        For nI := 1 To Len(aNomes)
+            cMsg += " | " + aNomes[nI] + ": " + _SelTxt(jInv[aNomes[nI]])
+        Next nI
+    ElseIf jInv <> Nil
+        cTxt := _SelTxt(jInv)
+        If !Empty(cTxt)
+            cMsg += " | " + cTxt
+        EndIf
+    EndIf
+
+Return cMsg
+
+/*/{Protheus.doc} logLocal
+Registra na ZS2 um erro de validacao do lado do Protheus (nao chamou a API).
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cEnt, character, entidade
+@param cChave, character, chave Protheus
+@param cMsg, character, mensagem
+@return Nil
+/*/
+Method logLocal(cEnt as Character, cChave as Character, cMsg as Character) Class FxSelApi
+
+    Local jRes := JsonObject():New()
+
+    jRes["ok"]   := .F.
+    jRes["http"] := 0
+    jRes["msg"]  := cMsg
+    jRes["raw"]  := ""
+    ::gravaLog("VALID", "", "", jRes, cEnt, cChave)
+
+Return
+
+/*/{Protheus.doc} execHttp
+Executa a chamada HTTP e monta o resultado padrao. SetChkStatus(.F.) para ler o
+corpo de 4xx/5xx; SetLegacySuccess(.F.) para aceitar toda a faixa 2xx.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cMetodo, character, GET POST PUT
+@param cPath, character, caminho
+@param cQuery, character, query string
+@param cBody, character, JSON (CP-1252; convertido para UTF-8 aqui)
+@param cEnt, character, entidade (log)
+@param cChave, character, chave (log)
+@return Json, resultado padrao
+/*/
+Method execHttp(cMetodo as Character, cPath as Character, cQuery as Character, cBody as Character, cEnt as Character, cChave as Character) as Json Class FxSelApi
+
+    Local cCode  := "" as Character
+    Local cRaw   := "" as Character
+    Local cEnvio := "" as Character
+    Local nHttp  := 0 as Numeric
+    Local jRes   := JsonObject():New()
+    Local jBody  := Nil
+    Local oCli   := Nil
+    Local xConv  := Nil
+    Local xTmp   := Nil
+    Local cErrCl := "" as Character
+
+    jRes["ok"]   := .F.
+    jRes["http"] := 0
+    jRes["msg"]  := ""
+    jRes["raw"]  := ""
+    jRes["body"] := Nil
+
+    If Empty(::cToken)
+        jRes["http"] := 401
+        jRes["msg"]  := "Token da Sellentt nao informado (MV_FXSTOK)."
+        ::gravaLog(cMetodo, cPath, cBody, jRes, cEnt, cChave)
+        Return jRes
+    EndIf
+
+    cEnvio := cBody
+    If !Empty(cEnvio) .And. ValType(DecodeUTF8(cEnvio)) <> "C"
+        cEnvio := EncodeUTF8(cEnvio)
+    EndIf
+
+    oCli := FWRest():New(::cHost)
+    oCli:SetPath(cPath)
+    oCli:SetTimeOut(::nTimeOut)
+    oCli:SetLegacySuccess(.F.)
+    oCli:SetChkStatus(.F.)
+
+    Do Case
+    Case cMetodo == "GET"
+        oCli:Get(::header(), cQuery)
+    Case cMetodo == "POST"
+        oCli:SetPostParams(cEnvio)
+        oCli:Post(::header())
+    Case cMetodo == "PUT"
+        oCli:Put(::header(), cEnvio)
+    EndCase
+
+    xTmp  := oCli:GetHTTPCode()
+    cCode := IIf(ValType(xTmp) == "C", AllTrim(xTmp), "")
+    xTmp  := oCli:GetLastError()
+    cErrCl := IIf(ValType(xTmp) == "C", AllTrim(xTmp), "")
+    // Em 4xx/5xx o FWRest pode devolver GetHTTPCode() vazio e so o texto do
+    // status no GetLastError() (visto na SAFRA: "Unauthorized"). Recupera o codigo.
+    If Empty(cCode)
+        cCode := _SelHttpCod(cErrCl)
+    EndIf
+    xTmp  := oCli:GetResult()
+    cRaw  := IIf(ValType(xTmp) == "C", xTmp, "")
+    nHttp := Val(cCode)
+
+    If !Empty(cRaw)
+        xConv := DecodeUTF8(cRaw)
+        If ValType(xConv) == "C"
+            cRaw := xConv
+        EndIf
+        jBody := JsonObject():New()
+        If Empty(jBody:FromJson(cRaw))
+            jRes["body"] := jBody
+        EndIf
+    EndIf
+
+    jRes["http"] := nHttp
+    jRes["raw"]  := cRaw
+
+    If nHttp >= 200 .And. nHttp <= 299
+        jRes["ok"]  := .T.
+        jRes["msg"] := "OK - HTTP " + cValToChar(nHttp)
+    ElseIf nHttp == 0
+        jRes["msg"] := "Sem resposta da Sellentt: " + cErrCl
+    Else
+        jRes["msg"] := ::msgErro(nHttp, jRes["body"])
+    EndIf
+
+    FreeObj(oCli)
+    ::gravaLog(cMetodo, cPath + IIf(Empty(cQuery), "", "?" + cQuery), cBody, jRes, cEnt, cChave)
+
+Return jRes
+
+/*/{Protheus.doc} header
+Headers da chamada. User-Agent obrigatorio: o FWRest nao manda nenhum e ha
+bordas (nginx) que recusam sem ele - licao do PlugBoleto, 23/09/2026.
+@type Method
+@author Lucas
+@since 30/11/2026
+@return Array, headers "Chave: Valor"
+/*/
+Method header() as Array Class FxSelApi
+
+    Local aHead := {} as Array
+
+    aAdd(aHead, "Content-Type: application/json; charset=utf-8")
+    aAdd(aHead, "Accept: application/json")
+    aAdd(aHead, "User-Agent: " + SEL_UA)
+    aAdd(aHead, "Authorization: Bearer " + ::cToken)
+
+Return aHead
+
+/*/{Protheus.doc} gravaLog
+Grava uma linha na ZS2. Falha ao gravar log nao interrompe a integracao.
+@type Method
+@author Lucas
+@since 30/11/2026
+@param cMetodo, character, metodo
+@param cPath, character, caminho (com query)
+@param cBody, character, JSON enviado
+@param jRes, json, resultado padrao
+@param cEnt, character, entidade
+@param cChave, character, chave
+@return Nil
+/*/
+Method gravaLog(cMetodo as Character, cPath as Character, cBody as Character, jRes as Json, cEnt as Character, cChave as Character) Class FxSelApi
+
+    Local aArea := GetArea() as Array
+    Local cUser := "" as Character
+    Local oErr  := Nil
+
+    If !FwAliasInDic("ZS2")
+        Return
+    EndIf
+
+    If IsBlind()
+        cUser := "JOB"
+    ElseIf FindFunction("RetCodUsr")
+        cUser := AllTrim(UsrRetName(RetCodUsr()))
+    EndIf
+
+    Try
+        DbSelectArea("ZS2")
+        RecLock("ZS2", .T.)
+            ZS2->ZS2_FILIAL := xFilial("ZS2")
+            ZS2->ZS2_DATA   := Date()
+            ZS2->ZS2_HORA   := Time()
+            ZS2->ZS2_ENTIDA := cEnt
+            ZS2->ZS2_CHAVE  := cChave
+            ZS2->ZS2_METODO := cMetodo
+            ZS2->ZS2_URL    := Left(cPath, 250)
+            ZS2->ZS2_HTTP   := jRes["http"]
+            ZS2->ZS2_STATUS := IIf(jRes["ok"], "1", "2")
+            ZS2->ZS2_MSG    := Left(jRes["msg"], 250)
+            ZS2->ZS2_ENVIO  := Left(cBody, SEL_LOG_MAX)
+            ZS2->ZS2_RETORN := Left(jRes["raw"], SEL_LOG_MAX)
+            ZS2->ZS2_ORIGEM := ::cOrigem
+            ZS2->ZS2_USER   := cUser
+        ZS2->(MsUnlock())
+    Catch oErr
+        FWLogMsg("WARN", , "FXSELAPI", "gravaLog", , "01", ;
+                 "Nao foi possivel gravar o log ZS2: " + oErr:Description, 0, 0, {})
+    EndTry
+
+    RestArea(aArea)
+
+Return
+
+/*/{Protheus.doc} _SelTxt
+Converte um valor do corpo de erro em texto sem gerar erro de runtime: texto
+como esta; Json via toJson; array elemento a elemento separado por virgula;
+numero, logico e data via cValToChar; qualquer outro valor (Nil) vira vazio.
+@type Static Function
+@author Lucas
+@since 30/11/2026
+@param xVal, variant, valor
+@return Character, texto
+/*/
+Static Function _SelTxt(xVal)
+
+    Local cRet := "" as Character
+    Local nI   := 0 as Numeric
+
+    Do Case
+    Case ValType(xVal) == "C"
+        cRet := xVal
+    Case ValType(xVal) == "J"
+        cRet := xVal:toJson()
+    Case ValType(xVal) == "A"
+        For nI := 1 To Len(xVal)
+            If nI > 1
+                cRet += ", "
+            EndIf
+            cRet += _SelTxt(xVal[nI])
+        Next nI
+    Case ValType(xVal) $ "NLD"
+        cRet := cValToChar(xVal)
+    EndCase
+
+Return cRet
+
+/*/{Protheus.doc} _SelHttpCod
+Recupera o codigo HTTP a partir do texto do GetLastError() do FWRest, que em
+respostas de erro pode vir sem o codigo (ex.: "Unauthorized") ou com ele na
+frente (ex.: "401 Unauthorized").
+@type Static Function
+@author Lucas
+@since 01/12/2026
+@param cTxt, character, retorno do GetLastError()
+@return Character, codigo HTTP com 3 digitos, ou "" se nao reconhecido
+/*/
+Static Function _SelHttpCod(cTxt)
+
+    Local cCod  := "" as Character
+    Local cUp   := Upper(AllTrim(cTxt)) as Character
+    Local aMapa := {} as Array
+    Local nI    := 0 as Numeric
+
+    If Val(Left(cUp, 3)) >= 100 .And. Val(Left(cUp, 3)) <= 599
+        Return Left(cUp, 3)
+    EndIf
+
+    aMapa := { ;
+        {"BAD REQUEST"          , "400"}, ;
+        {"UNAUTHORIZED"         , "401"}, ;
+        {"FORBIDDEN"            , "403"}, ;
+        {"NOT FOUND"            , "404"}, ;
+        {"METHOD NOT ALLOWED"   , "405"}, ;
+        {"CONFLICT"             , "409"}, ;
+        {"UNPROCESSABLE"        , "422"}, ;
+        {"TOO MANY REQUESTS"    , "429"}, ;
+        {"INTERNAL SERVER ERROR", "500"}, ;
+        {"BAD GATEWAY"          , "502"}, ;
+        {"SERVICE UNAVAILABLE"  , "503"}, ;
+        {"GATEWAY TIMEOUT"      , "504"}  }
+
+    For nI := 1 To Len(aMapa)
+        If aMapa[nI][1] $ cUp
+            cCod := aMapa[nI][2]
+            Exit
+        EndIf
+    Next nI
+
+Return cCod
