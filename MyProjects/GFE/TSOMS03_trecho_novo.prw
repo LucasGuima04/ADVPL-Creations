@@ -88,25 +88,25 @@ User Function TSOMS03G(cCarga, cSeq, cDir, lConf)
 	// lViewPDF      = .F. -> nao abre/baixa o PDF (o painel copia para a pasta escolhida)
 	oRel := IpFwMsPrinter():New(cArquivo,,, cDir, .T.,,, .F.)
 
-	oRel:StartPage()
-	// Chamado direto (sem Processa): o painel ja esta dentro de um Processa,
-	// e um Processa dentro do outro deixa a sessao em estado inconsistente
-	ImpRel()
-	oRel:EndPage()
-
-	// Garante que o calculo fiscal usado no impCodigo (MaFisIni por item)
-	// nao fique aberto para o proximo faturamento
-	While nFis < 20 .and. MaFisFound("NF")
-		MaFisEnd()
-		nFis++
-	EndDo
-
-	// Conferencia de carga no mesmo PDF (mesma ordem da rotina original)
-	If lConf .and. (lRet .or. lTemNF)
+	// 1) Conferencia de carga primeiro (pagina 1).
+	//    Antes a condicao era "lConf .and. (lRet .or. lTemNF)", mas o lRet so
+	//    e preenchido dentro do ImpRel (impNotas), que agora roda depois.
+	//    O lTemNF (COUNT na SC9 com C9_NFISCAL preenchido) ja basta.
+	//    A SIROMS02 faz o proprio StartPage/EndPage.
+	If lConf .and. lTemNF
 		u_SIROMS02(cCarga, cCarga)
 	Endif
 
-	oRel:print()
-	oRel := Nil   // o print() do IPFwMsPrinter ja libera o objeto
+	// 2) Romaneio depois. ImpRel chamado direto (sem Processa): esta sessao nao tem tela.
+	//    O startPage do IpFwMsPrinter zera a linha, entao o romaneio comeca
+	//    no topo da pagina seguinte.
+	oRel:StartPage()
+		ImpRel()
+	oRel:EndPage()
+
+	oRel:print(.F.)
+		FreeObj(oRel)
+	oRel := Nil
 
 Return .T.
+

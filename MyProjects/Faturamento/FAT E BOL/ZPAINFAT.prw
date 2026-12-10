@@ -13,10 +13,12 @@ Fluxo:
        - DANFES_<data>_<hora>.pdf        um PDF com os DANFEs de todas as notas
        - <chave>-procNFe.xml             um XML por nota (buscado no TSS)
        - BOLETOS - NFs <notas>.pdf       um PDF com os boletos (FXBOL002)
-       - relCargas1_<carga>_<hora>.pdf   romaneio + conferencia, um por carga
-  4) "Imprimir boletos": abre o IMPRIMEBOL para reimpressao manual
-  5) "Gerar individual": escolhe quais documentos gerar
-  6) "Pesquisar pedido": abre a visualizacao do pedido (MATA410) e posiciona na carga dele
+       - relCargas1_<carga>_<hora>.pdf   conferencia + romaneio, um por carga
+  4) "Gerar DANFE": DANFE (e XML, se pedido) de notas avulsas, sem carga
+  5) "Visualizar carga": pedidos da carga posicionada, para conferencia
+  6) "Monitor": situacao na Sefaz (TSS) das notas da carga posicionada
+  7) "Imprimir boletos": abre o IMPRIMEBOL para reimpressao manual
+  8) "Pesquisar pedido": abre a visualizacao do pedido (MATA410) e posiciona na carga dele
 
 Como as partes conversam:
   - A geracao roda em outra sessao do servidor (StartJob -> U_ZPFJOB); a tela so
@@ -25,10 +27,15 @@ Como as partes conversam:
     U_ZPAINFAT chama o MATA460B e reabre o painel na volta (ver U_ZPAINFAT).
 
 Legenda:
-  Branco  = carga montada, ainda sem nota
-  Amarelo = faturada, aguardando autorizacao da Sefaz
-  Verde   = todas as notas autorizadas (liberada para gerar)
-  Azul    = documentos ja gerados desde que o painel foi aberto
+  Branco   = carga montada, ainda sem nota
+  Amarelo  = faturada, aguardando autorizacao da Sefaz
+  Vermelho = alguma nota da carga rejeitada ou denegada
+  Verde    = todas as notas autorizadas (liberada para gerar)
+
+Parametro "Somente pendentes e faturadas hoje": as cargas totalmente autorizadas
+so aparecem se foram faturadas hoje (data-base), mesmo fora do periodo; as
+pendentes (sem nota, aguardando ou rejeitadas) aparecem se a data da carga
+estiver no periodo.
 
 Chamada pelo menu (modulo 39 - OMS): U_ZPAINFAT
 @type User Function
@@ -41,8 +48,8 @@ Static cAlsTmp  := ""
 Static oMark    := Nil
 Static dParDe   := CToD("")
 Static dParAte  := CToD("")
+Static lParHoje := .T.         // "Somente pendentes e faturadas hoje"
 Static cAcao    := ""          // acao pedida pela tela para rodar com o painel fechado
-Static aGerados := {}          // cargas com documentos ja gerados (legenda azul)
 
 // Boleto automatico (FXBOL002 / U_FXBOL002A)
 #Define ZP_BOL_BANCO   "341"
@@ -54,6 +61,9 @@ Static aGerados := {}          // cargas com documentos ja gerados (legenda azul
 #Define ZP_BOL_JUROS   1          // % de juros ao mes (impresso como valor ao dia = % / 30)
 #Define ZP_BOL_LOGO    "\boletos_totvsip\logotipos\logo_itau.bmp"
 
+// Serie sugerida na tela "Gerar DANFE"
+#Define ZP_SERIE_PAD   "001"
+
 User Function ZPAINFAT()
 
     Local cFunAnt := ""
@@ -62,13 +72,9 @@ User Function ZPAINFAT()
         Return
     EndIf
 
-    aGerados := {}
-
     // A tela e montada dentro de um laco. Quando o usuario pede "Faturar carga",
     // a tela e a tabela temporaria sao destruidas, o MATA460B roda sozinho (como
     // se fosse aberto pelo menu) e o painel e montado de novo, ja atualizado.
-    // Motivo: com a tela do painel aberta, o MATA460B deixava de faturar depois
-    // de um "Gerar documentos"; fechar e abrir o painel sempre resolveu.
     While .T.
 
         cAcao := ""
@@ -126,13 +132,15 @@ Static Function ZPerg()
 
     aAdd(aPergs, {1, "Data da carga de" , IIf(Empty(dParDe) , Date() - 7, dParDe) , "", "", "", "", 60, .T.})
     aAdd(aPergs, {1, "Data da carga ate", IIf(Empty(dParAte), Date()    , dParAte), "", "", "", "", 60, .T.})
+    aAdd(aPergs, {4, "Filtro", lParHoje, "Somente pendentes e faturadas hoje", 120, "", .F.})
 
     If !ParamBox(aPergs, "Painel de Documentos por Carga", @aRet)
         Return .F.
     EndIf
 
-    dParDe  := aRet[1]
-    dParAte := aRet[2]
+    dParDe   := aRet[1]
+    dParAte  := aRet[2]
+    lParHoje := aRet[3]
 
 Return .T.
 
@@ -166,56 +174,67 @@ Static Function ZAbreQry(cQry)
 
 Return cAlias
 
-// Chave da carga usada na lista de cargas ja geradas
-Static Function ZChave(cCarga, cSeq)
-Return AllTrim(cCarga) + "|" + AllTrim(cSeq)
-
 //------------------------------------------------------------------
-// Carrega as cargas do periodo com a contagem de notas e autorizadas
+// Carrega as cargas com a contagem de notas autorizadas e rejeitadas
 Static Function ZCarrega()
 
     Local cAlias  := ""
     Local cQry    := ""
     Local cSF2    := RetSqlName("SF2")
     Local cFilF2  := xFilial("SF2")
+    Local cHoje   := DToS(dDataBase)
+    Local cNFCar  := ""
     Local cStatus := ""
 
     TCSqlExec("DELETE FROM " + oTmpTab:GetRealName())
     TCRefresh(oTmpTab:GetRealName())
 
+    // Notas da carga (usado nas subconsultas)
+    cNFCar := " FROM " + cSF2 + " F2 WHERE F2.F2_FILIAL = '" + cFilF2 + "' AND F2.F2_CARGA = DAK.DAK_COD " + ;
+              " AND F2.F2_SEQCAR = DAK.DAK_SEQCAR AND F2.D_E_L_E_T_ = ' ' "
+
     cQry += " SELECT DAK.DAK_COD, DAK.DAK_SEQCAR, DAK.DAK_DATA, DAK.DAK_PESO, DAK.DAK_VALOR, "
     cQry += "        COALESCE(SA4.A4_NREDUZ, ' ') AS TRANSP, "
-    cQry += "        (SELECT COUNT(*) FROM " + cSF2 + " F2 "
-    cQry += "          WHERE F2.F2_FILIAL = '" + cFilF2 + "' AND F2.F2_CARGA = DAK.DAK_COD "
-    cQry += "            AND F2.F2_SEQCAR = DAK.DAK_SEQCAR AND F2.D_E_L_E_T_ = ' ') AS QTDNF, "
-    cQry += "        (SELECT COUNT(*) FROM " + cSF2 + " F2 "
-    cQry += "          WHERE F2.F2_FILIAL = '" + cFilF2 + "' AND F2.F2_CARGA = DAK.DAK_COD "
-    cQry += "            AND F2.F2_SEQCAR = DAK.DAK_SEQCAR AND F2.F2_FIMP = 'S' "
-    cQry += "            AND F2.D_E_L_E_T_ = ' ') AS QTDAUT "
+    cQry += "        (SELECT COUNT(*) " + cNFCar + ") AS QTDNF, "
+    cQry += "        (SELECT COUNT(*) " + cNFCar + " AND F2.F2_FIMP = 'S') AS QTDAUT, "
+    cQry += "        (SELECT COUNT(*) " + cNFCar + " AND F2.F2_FIMP IN ('N','D')) AS QTDREJ, "
+    cQry += "        (SELECT COALESCE(MAX(F2.F2_EMISSAO), ' ') " + cNFCar + ") AS ULTEMI "
     cQry += "   FROM " + RetSqlName("DAK") + " DAK "
     cQry += "   LEFT JOIN " + RetSqlName("SA4") + " SA4 "
     cQry += "          ON SA4.A4_FILIAL = '" + xFilial("SA4") + "' AND SA4.A4_COD = DAK.DAK_TRANSP "
     cQry += "         AND SA4.D_E_L_E_T_ = ' ' "
     cQry += "  WHERE DAK.DAK_FILIAL = '" + xFilial("DAK") + "' "
-    cQry += "    AND DAK.DAK_DATA BETWEEN '" + DToS(dParDe) + "' AND '" + DToS(dParAte) + "' "
     cQry += "    AND DAK.D_E_L_E_T_ = ' ' "
+    If lParHoje
+        // periodo informado OU faturada hoje (mesmo que a carga seja de outro dia)
+        cQry += "    AND ( DAK.DAK_DATA BETWEEN '" + DToS(dParDe) + "' AND '" + DToS(dParAte) + "' "
+        cQry += "          OR EXISTS (SELECT 1 " + cNFCar + " AND F2.F2_EMISSAO = '" + cHoje + "') ) "
+    Else
+        cQry += "    AND DAK.DAK_DATA BETWEEN '" + DToS(dParDe) + "' AND '" + DToS(dParAte) + "' "
+    EndIf
     cQry += "  ORDER BY DAK.DAK_COD DESC, DAK.DAK_SEQCAR "
 
     cAlias := ZAbreQry(cQry)
 
     While !(cAlias)->(Eof())
 
-        // sem nota / aguardando autorizacao / liberada / ja gerada
+        // sem nota / rejeitada ou denegada / aguardando autorizacao / liberada
         Do Case
             Case (cAlias)->QTDNF == 0
                 cStatus := "S"
+            Case (cAlias)->QTDREJ > 0
+                cStatus := "R"
             Case (cAlias)->QTDAUT < (cAlias)->QTDNF
                 cStatus := "A"
-            Case aScan(aGerados, ZChave((cAlias)->DAK_COD, (cAlias)->DAK_SEQCAR)) > 0
-                cStatus := "G"
             OtherWise
                 cStatus := "L"
         EndCase
+
+        // Filtro "hoje": carga toda autorizada so aparece se foi faturada hoje
+        If lParHoje .And. cStatus == "L" .And. AllTrim((cAlias)->ULTEMI) <> cHoje
+            (cAlias)->(DbSkip())
+            Loop
+        EndIf
 
         RecLock(cAlsTmp, .T.)
             (cAlsTmp)->TR_OK     := "  "
@@ -269,8 +288,8 @@ Static Function ZBrowse()
 
     oMark:AddLegend("TR_STATUS == 'S'", "WHITE" , "Carga sem nota (faturar)")
     oMark:AddLegend("TR_STATUS == 'A'", "YELLOW", "Aguardando autorizacao Sefaz")
-    oMark:AddLegend("TR_STATUS == 'L'", "GREEN" , "Liberada para gerar documentos")
-    oMark:AddLegend("TR_STATUS == 'G'", "BLUE"  , "Documentos gerados")
+    oMark:AddLegend("TR_STATUS == 'R'", "RED"   , "Nota rejeitada ou denegada na carga")
+    oMark:AddLegend("TR_STATUS == 'L'", "GREEN" , "Todas as notas autorizadas")
 
     oMark:Activate()
 
@@ -282,12 +301,14 @@ Static Function MenuDef()
     Local aRotina := {}
 
     ADD OPTION aRotina TITLE "Gerar documentos" ACTION "U_ZPFGER" OPERATION 2 ACCESS 0
+    ADD OPTION aRotina TITLE "Gerar DANFE"      ACTION "U_ZPFDAN" OPERATION 2 ACCESS 0
+    ADD OPTION aRotina TITLE "Visualizar carga" ACTION "U_ZPFVIS" OPERATION 2 ACCESS 0
+    ADD OPTION aRotina TITLE "Monitor"          ACTION "U_ZPFMON" OPERATION 2 ACCESS 0
     ADD OPTION aRotina TITLE "Atualizar"        ACTION "U_ZPFATU" OPERATION 2 ACCESS 0
     ADD OPTION aRotina TITLE "Faturar carga"    ACTION "U_ZPFFAT" OPERATION 3 ACCESS 0
     ADD OPTION aRotina TITLE "Imprimir boletos" ACTION "U_ZPFBOL" OPERATION 2 ACCESS 0
-    ADD OPTION aRotina TITLE "Parametros"       ACTION "U_ZPFPAR" OPERATION 3 ACCESS 0
-    ADD OPTION aRotina TITLE "Gerar individual" ACTION "U_ZPFTST" OPERATION 2 ACCESS 0
     ADD OPTION aRotina TITLE "Pesquisar pedido" ACTION "U_ZPFPED" OPERATION 2 ACCESS 0
+    ADD OPTION aRotina TITLE "Parametros"       ACTION "U_ZPFPAR" OPERATION 3 ACCESS 0
 
 Return aRotina
 
@@ -349,58 +370,29 @@ Static Function ZLimpaAmb()
 
 Return
 
-//------------------------------------------------------------------
-// Botao "Gerar documentos": gera tudo e copia para a maquina do usuario
-User Function ZPFGER()
-    ZGeraDocs("SSSSS")
-Return
+//==================================================================
+// GERAR DOCUMENTOS (cargas marcadas)
+//==================================================================
 
-// Botao "Gerar individual": pergunta o que gerar (XML, DANFE, boletos,
-// romaneio) e se copia para o computador. Usa MsgYesNo de proposito
-// (nao mexe em nenhuma variavel de parametro).
-User Function ZPFTST()
-
-    Local aPerg := {"Gerar XML?", "Gerar DANFE?", "Gerar boletos?", "Gerar romaneio + conferencia?", ;
-                    "Copiar os arquivos para o seu computador?"}
-    Local cOpc  := ""
-    Local nI
-
-    For nI := 1 To Len(aPerg)
-        cOpc += IIf(MsgYesNo(aPerg[nI], "Gerar individual (" + cValToChar(nI) + " de 5)"), "S", "N")
-    Next nI
-
-    ZGeraDocs(cOpc)
-
-Return
-
-// cOpc = 5 letras S/N: XML, DANFE, boletos, romaneio, copiar para o usuario
+// Botao "Gerar documentos"
 // Ordem: cargas marcadas -> pasta de destino -> escolha dos boletos -> geracao
-Static Function ZGeraDocs(cOpc)
+User Function ZPFGER()
 
-    Local aCargas  := {}           // {carga, sequencia, recno na temporaria}
-    Local cBase    := "\spool\fatcarga\"
-    Local cExec    := cBase + AllTrim(RetCodUsr()) + "_" + DToS(Date()) + "_" + StrTran(Time(), ":", "") + "\"
+    Local aCargas  := {}           // {carga, sequencia}
     Local cParam   := ""
-    Local cRet     := ""
-    Local cLib     := ""
-    // Somente o tipo do remote decide (5 = SmartClient HTML). O nome da lib
-    // contem "HTML" ate no SmartClient instalado, entao nao serve para isso.
-    Local lHtml    := (GetRemoteType(@cLib) == 5)
-    Local lCopiar  := SubStr(cOpc, 5, 1) == "S"
-    Local cLocal   := ""           // pasta do usuario (SmartClient instalado)
+    Local cLocal   := ""
+    Local lHtml    := ZEhHtml()
     Local aTit     := {}           // titulos para a escolha dos boletos
     Local cBolRecs := ""           // RECNOs da SE1 escolhidos, separados por virgula
-    Local aLinhas  := {}
+    Local cExec    := ""
     Local aLog     := {}
-    Local aFiles   := {}
-    Local nPos     := 0
     Local nI
 
     // Linha marcada = TR_OK preenchido (a temporaria e so desta tela)
     (cAlsTmp)->(DbGoTop())
     While !(cAlsTmp)->(Eof())
         If !Empty((cAlsTmp)->TR_OK)
-            aAdd(aCargas, {(cAlsTmp)->TR_CARGA, (cAlsTmp)->TR_SEQCAR, (cAlsTmp)->(Recno())})
+            aAdd(aCargas, {(cAlsTmp)->TR_CARGA, (cAlsTmp)->TR_SEQCAR})
             // carga + sequencia com tamanho fixo (sequencia vazia preservada)
             cParam += IIf(Empty(cParam), "", "|") + (cAlsTmp)->TR_CARGA + (cAlsTmp)->TR_SEQCAR
         EndIf
@@ -413,79 +405,44 @@ Static Function ZGeraDocs(cOpc)
         Return
     EndIf
 
-    // 1) Pasta de destino, antes de gerar. Pelo navegador nao ha escolha de
-    //    pasta: cada arquivo vira um download.
-    If lCopiar .And. !lHtml
-        // 16 = GETF_LOCALHARD, 128 = GETF_RETDIRECTORY
-        cLocal := cGetFile("", "Pasta para salvar os documentos", 0, "C:\", .F., 16 + 128, .T.)
-        If Empty(cLocal)
-            MsgInfo("Nenhuma pasta selecionada. Nada foi gerado.", "Atencao")
-            Return
-        EndIf
-        If Right(cLocal, 1) <> "\"
-            cLocal += "\"
-        EndIf
+    // 1) Pasta de destino
+    If !ZPasta(lHtml, @cLocal)
+        Return
     EndIf
 
     // 2) Escolha dos boletos (titulos das notas das cargas marcadas)
-    If SubStr(cOpc, 3, 1) == "S"
-        aTit := ZTitCargas(aCargas)
-        If !Empty(aTit)
-            If !ZSelBoletos(@aTit)
-                MsgInfo("Geracao cancelada. Nada foi gerado.", "Atencao")
-                Return
-            EndIf
-            For nI := 1 To Len(aTit)
-                If aTit[nI,1]
-                    cBolRecs += IIf(Empty(cBolRecs), "", ",") + cValToChar(aTit[nI,12])
-                EndIf
-            Next nI
+    aTit := ZTitCargas(aCargas)
+    If !Empty(aTit)
+        If !ZSelBoletos(@aTit)
+            MsgInfo("Geracao cancelada. Nada foi gerado.", "Atencao")
+            Return
         EndIf
-    EndIf
-
-    ZMkDir(cBase)
-    ZMkDir(cExec)
-
-    // 3) A geracao roda em outra sessao do servidor; os arquivos ficam em cExec
-    FWMsgRun(, {|| cRet := StartJob("U_ZPFJOB", GetEnvServer(), .T., cEmpAnt, cFilAnt, cParam, cExec, RetCodUsr(), cOpc, cBolRecs) }, ;
-             "Aguarde", "Gerando documentos de " + cValToChar(Len(aCargas)) + " carga(s)...")
-
-    If ValType(cRet) <> "C" .Or. Empty(cRet)
-        aAdd(aLog, "A geracao em segundo plano nao retornou resultado. Verifique o console.log do servidor.")
-    Else
-        aLinhas := StrTokArr2(cRet, CRLF, .F.)
-        For nI := 1 To Len(aLinhas)
-            If Left(aLinhas[nI], 4) == "#OK#"
-                // carga gerada com sucesso: fica azul e e desmarcada
-                nPos := aScan(aCargas, {|x| AllTrim(x[1] + x[2]) == AllTrim(SubStr(aLinhas[nI], 5))})
-                If nPos > 0
-                    aAdd(aGerados, ZChave(aCargas[nPos,1], aCargas[nPos,2]))
-                    (cAlsTmp)->(DbGoTo(aCargas[nPos,3]))
-                    RecLock(cAlsTmp, .F.)
-                        (cAlsTmp)->TR_STATUS := "G"
-                        (cAlsTmp)->TR_OK     := "  "
-                    (cAlsTmp)->(MsUnlock())
-                EndIf
-            Else
-                aAdd(aLog, aLinhas[nI])
+        For nI := 1 To Len(aTit)
+            If aTit[nI,1]
+                cBolRecs += IIf(Empty(cBolRecs), "", ",") + cValToChar(aTit[nI,12])
             EndIf
         Next nI
-        (cAlsTmp)->(DbGoTop())
     EndIf
 
-    // 4) Copia os arquivos gerados para a maquina do usuario e limpa o servidor
-    ZListaArq(cExec, @aFiles)
-    If lCopiar
-        If !Empty(aFiles)
-            ZEntrega(aFiles, lHtml, cLocal)
+    // 3) Geracao em outra sessao do servidor
+    cExec := ZDirExec()
+    aLog  := ZRodaJob("CARGA", cParam, cExec, cBolRecs, .T., ;
+                      "Gerando documentos de " + cValToChar(Len(aCargas)) + " carga(s)...")
+
+    // 4) Desmarca as cargas (a cor continua a da situacao das notas)
+    (cAlsTmp)->(DbGoTop())
+    While !(cAlsTmp)->(Eof())
+        If !Empty((cAlsTmp)->TR_OK)
+            RecLock(cAlsTmp, .F.)
+                (cAlsTmp)->TR_OK := "  "
+            (cAlsTmp)->(MsUnlock())
         EndIf
-        aEval(aFiles, {|x| FErase(x)})
-        DirRemove(cExec)
-    ElseIf Empty(aFiles)
-        DirRemove(cExec)
-    Else
-        aAdd(aLog, cValToChar(Len(aFiles)) + " arquivo(s) deixados no servidor (nao copiados) em " + cExec)
-    EndIf
+        (cAlsTmp)->(DbSkip())
+    EndDo
+    (cAlsTmp)->(DbGoTop())
+
+    // 5) Copia para a maquina do usuario e limpa o servidor
+    ZFinaliza(cExec, lHtml, cLocal, @aLog)
 
     oMark:Refresh(.T.)
     ZShowLog(aLog)
@@ -602,17 +559,440 @@ Static Function ZSelTot(aTit)
 
 Return "Titulo(s) selecionado(s): " + cValToChar(nQtd) + "      Saldo total: " + AllTrim(Transform(nVal, "@E 999,999,999.99"))
 
+//==================================================================
+// GERAR DANFE (notas avulsas)
+//==================================================================
+
+// Botao "Gerar DANFE": pasta -> parametros (saida fixa, nota de/ate, serie,
+// exportar XML) -> geracao de um PDF com os DANFEs das notas autorizadas
+User Function ZPFDAN()
+
+    Local lHtml   := ZEhHtml()
+    Local cLocal  := ""
+    Local aPergs  := {}
+    Local aRet    := {}
+    Local nTamDoc := TamSX3("F2_DOC")[1]
+    Local nTamSer := TamSX3("F2_SERIE")[1]
+    Local cNfDe   := ""
+    Local cNfAte  := ""
+    Local cSerie  := ""
+    Local lXml    := .F.
+    Local cAlias  := ""
+    Local cQry    := ""
+    Local cParam  := ""
+    Local cNaoAut := ""
+    Local nQtd    := 0
+    Local cExec   := ""
+    Local aLog    := {}
+
+    // 1) Pasta de destino
+    If !ZPasta(lHtml, @cLocal)
+        Return
+    EndIf
+
+    // 2) Parametros
+    aAdd(aPergs, {1, "Operacao" , "2-Saida"                  , "@!", "", "", ".F.", 50, .F.})
+    aAdd(aPergs, {1, "Nota de"  , Space(nTamDoc)              , "@!", "", "", ""   , 60, .T.})
+    aAdd(aPergs, {1, "Nota ate" , Space(nTamDoc)              , "@!", "", "", ""   , 60, .F.})
+    aAdd(aPergs, {1, "Serie"    , PadR(ZP_SERIE_PAD, nTamSer) , "@!", "", "", ""   , 30, .T.})
+    aAdd(aPergs, {4, "XML"      , .T., "Exportar XML junto", 90, "", .F.})
+
+    If !ParamBox(aPergs, "Gerar DANFE", @aRet)
+        Return
+    EndIf
+
+    // Numero com zeros a esquerda (81959 -> 000081959); "ate" vazio = so a nota "de"
+    cNfDe  := PadL(AllTrim(aRet[2]), nTamDoc, "0")
+    cNfAte := IIf(Empty(aRet[3]), cNfDe, PadL(AllTrim(aRet[3]), nTamDoc, "0"))
+    cSerie := PadR(AllTrim(aRet[4]), nTamSer)
+    lXml   := aRet[5]
+
+    If cNfAte < cNfDe
+        MsgInfo("A nota final e menor que a nota inicial.", "Gerar DANFE")
+        Return
+    EndIf
+
+    // 3) Notas de saida da faixa; so as autorizadas vao para o DANFE
+    cQry := " SELECT F2_DOC, F2_SERIE, F2_FIMP, F2_CHVNFE "
+    cQry += "   FROM " + RetSqlName("SF2")
+    cQry += "  WHERE F2_FILIAL = '" + xFilial("SF2") + "' "
+    cQry += "    AND F2_DOC BETWEEN '" + cNfDe + "' AND '" + cNfAte + "' "
+    cQry += "    AND F2_SERIE = '" + cSerie + "' "
+    cQry += "    AND D_E_L_E_T_ = ' ' "
+    cQry += "  ORDER BY F2_DOC "
+    cAlias := ZAbreQry(cQry)
+
+    While !(cAlias)->(Eof())
+        If (cAlias)->F2_FIMP == "S"
+            // doc + serie + chave (doc e serie com tamanho fixo)
+            cParam += IIf(Empty(cParam), "", "|") + (cAlias)->F2_DOC + (cAlias)->F2_SERIE + AllTrim((cAlias)->F2_CHVNFE)
+            nQtd++
+        Else
+            cNaoAut += AllTrim((cAlias)->F2_DOC) + " (" + ZDescFimp((cAlias)->F2_FIMP) + ")" + CRLF
+        EndIf
+        (cAlias)->(DbSkip())
+    EndDo
+    (cAlias)->(DbCloseArea())
+
+    If !Empty(cNaoAut)
+        aAdd(aLog, "Notas nao autorizadas, sem DANFE:" + CRLF + cNaoAut)
+    EndIf
+
+    If nQtd == 0
+        aAdd(aLog, "Nenhuma nota autorizada encontrada para a serie " + AllTrim(cSerie) + ;
+                   " entre " + AllTrim(cNfDe) + " e " + AllTrim(cNfAte) + ".")
+        ZShowLog(aLog)
+        Return
+    EndIf
+
+    // 4) Geracao em outra sessao do servidor
+    cExec := ZDirExec()
+    aEval(ZRodaJob("DANFE", cParam, cExec, "", lXml, "Gerando DANFE de " + cValToChar(nQtd) + " nota(s)..."), ;
+          {|x| aAdd(aLog, x)})
+
+    // 5) Copia para a maquina do usuario e limpa o servidor
+    ZFinaliza(cExec, lHtml, cLocal, @aLog)
+    ZShowLog(aLog)
+
+Return
+
+//==================================================================
+// VISUALIZAR CARGA
+//==================================================================
+
+// Botao "Visualizar carga": pedidos da carga posicionada no painel
+User Function ZPFVIS()
+
+    Local cCarga := (cAlsTmp)->TR_CARGA
+    Local cSeq   := (cAlsTmp)->TR_SEQCAR
+    Local aPed   := {}
+    Local oDlg   := Nil
+    Local oLbx   := Nil
+    Local cCab   := ""
+    Local cTot   := ""
+    Local nPeso  := 0
+    Local nValor := 0
+    Local nNfs   := 0
+    Local nAut   := 0
+    Local nI
+
+    If Empty(cCarga)
+        MsgInfo("Posicione em uma carga (clique na linha) e tente de novo.", "Visualizar carga")
+        Return
+    EndIf
+
+    FWMsgRun(, {|| aPed := ZPedCarga(cCarga, cSeq) }, "Aguarde", "Buscando pedidos da carga...")
+
+    If Empty(aPed)
+        MsgInfo("Nenhum pedido encontrado na carga " + AllTrim(cCarga) + ".", "Visualizar carga")
+        Return
+    EndIf
+
+    For nI := 1 To Len(aPed)
+        nPeso  += aPed[nI,11]
+        nValor += aPed[nI,12]
+        If !Empty(aPed[nI,13])
+            nNfs++
+            If aPed[nI,15] == "S"
+                nAut++
+            EndIf
+        EndIf
+    Next nI
+
+    cCab := "Carga " + AllTrim(cCarga) + IIf(Empty(cSeq), "", " / seq. " + AllTrim(cSeq)) + ;
+            "   -   " + DToC((cAlsTmp)->TR_DATA) + "   -   " + AllTrim((cAlsTmp)->TR_TRANSP)
+    cTot := cValToChar(Len(aPed)) + " pedido(s)   |   Peso: " + AllTrim(Transform(nPeso, "@E 999,999,999.999")) + ;
+            "   |   Valor: " + AllTrim(Transform(nValor, "@E 999,999,999.99")) + ;
+            "   |   Notas: " + cValToChar(nNfs) + " (" + cValToChar(nAut) + " autorizada(s))"
+
+    DEFINE MSDIALOG oDlg TITLE "Visualizar carga" FROM 0, 0 TO 500, 1150 PIXEL
+
+    @ 005, 005 SAY cCab SIZE 560, 10 OF oDlg PIXEL
+
+    @ 018, 005 LISTBOX oLbx FIELDS HEADER "Seq.", "Pedido", "Cliente", "Loja", "Nome", "Cidade/UF", "Vendedor", ;
+               "Cond. pagto", "Frete", "Quantidade", "Peso", "Valor", "Nota", "Situacao da nota" ;
+               SIZE 565, 192 OF oDlg PIXEL ;
+               ON DBLCLICK ZVisPed(aPed[oLbx:nAt,2])
+
+    oLbx:SetArray(aPed)
+    oLbx:bLine := {|| { aPed[oLbx:nAt,1], aPed[oLbx:nAt,2], aPed[oLbx:nAt,3], aPed[oLbx:nAt,4], aPed[oLbx:nAt,5], ;
+                        aPed[oLbx:nAt,6], aPed[oLbx:nAt,7], aPed[oLbx:nAt,8], aPed[oLbx:nAt,9], ;
+                        Transform(aPed[oLbx:nAt,10], "@E 999,999,999.99"), ;
+                        Transform(aPed[oLbx:nAt,11], "@E 999,999.999"), ;
+                        Transform(aPed[oLbx:nAt,12], "@E 999,999,999.99"), ;
+                        aPed[oLbx:nAt,13], aPed[oLbx:nAt,14] } }
+
+    @ 215, 005 SAY cTot SIZE 450, 10 OF oDlg PIXEL
+    @ 230, 005 SAY "Duplo clique no pedido abre a visualizacao dele." SIZE 300, 10 OF oDlg PIXEL
+    @ 228, 460 BUTTON "Ver pedido" SIZE 50, 13 OF oDlg PIXEL ACTION ZVisPed(aPed[oLbx:nAt,2])
+    @ 228, 520 BUTTON "Fechar"     SIZE 50, 13 OF oDlg PIXEL ACTION oDlg:End()
+
+    ACTIVATE MSDIALOG oDlg CENTERED
+
+Return
+
 //------------------------------------------------------------------
+// Pedidos da carga com os dados de conferencia.
+// Linha: {seq, pedido, cliente, loja, nome, cidade/UF, vendedor, cond. pagto,
+//         frete, quantidade, peso, valor, nota/serie, situacao, F2_FIMP}
+// Quantidade, valor e peso vem da liberacao (SC9) do pedido nesta carga;
+// o peso e quantidade x peso bruto do produto (B1_PESBRU).
+Static Function ZPedCarga(cCarga, cSeq)
+
+    Local aPed   := {}
+    Local cAlias := ""
+    Local cQry   := ""
+    Local cFrete := ""
+
+    cQry := " SELECT X.*, COALESCE(F2.F2_FIMP, ' ') AS FIMP FROM ( "
+    cQry += " SELECT DAI.DAI_SEQUEN AS SEQ, DAI.DAI_PEDIDO AS PEDIDO, DAI.DAI_CLIENT AS CLIENTE, DAI.DAI_LOJA AS LOJA, "
+    cQry += "        COALESCE(A1.A1_NREDUZ, ' ') AS NREDUZ, COALESCE(A1.A1_MUN, ' ') AS MUN, COALESCE(A1.A1_EST, ' ') AS EST, "
+    cQry += "        COALESCE(C5.C5_VEND1, ' ') AS VEND, COALESCE(A3.A3_NREDUZ, ' ') AS NOMVEN, "
+    cQry += "        COALESCE(C5.C5_CONDPAG, ' ') AS CONDPAG, COALESCE(E4.E4_DESCRI, ' ') AS DESCPAG, "
+    cQry += "        COALESCE(C5.C5_TPFRETE, ' ') AS TPFRETE, "
+    cQry += "        COALESCE(C9.QTD, 0) AS QTD, COALESCE(C9.VALOR, 0) AS VALOR, COALESCE(C9.PESO, 0) AS PESO, "
+    cQry += "        COALESCE(C9.NOTA, ' ') AS NOTA, COALESCE(C9.SERIE, ' ') AS SERIE "
+    cQry += "   FROM " + RetSqlName("DAI") + " DAI "
+    cQry += "   LEFT JOIN " + RetSqlName("SC5") + " C5 "
+    cQry += "          ON C5.C5_FILIAL = '" + xFilial("SC5") + "' AND C5.C5_NUM = DAI.DAI_PEDIDO AND C5.D_E_L_E_T_ = ' ' "
+    cQry += "   LEFT JOIN " + RetSqlName("SA1") + " A1 "
+    cQry += "          ON A1.A1_FILIAL = '" + xFilial("SA1") + "' AND A1.A1_COD = DAI.DAI_CLIENT "
+    cQry += "         AND A1.A1_LOJA = DAI.DAI_LOJA AND A1.D_E_L_E_T_ = ' ' "
+    cQry += "   LEFT JOIN " + RetSqlName("SA3") + " A3 "
+    cQry += "          ON A3.A3_FILIAL = '" + xFilial("SA3") + "' AND A3.A3_COD = C5.C5_VEND1 AND A3.D_E_L_E_T_ = ' ' "
+    cQry += "   LEFT JOIN " + RetSqlName("SE4") + " E4 "
+    cQry += "          ON E4.E4_FILIAL = '" + xFilial("SE4") + "' AND E4.E4_CODIGO = C5.C5_CONDPAG AND E4.D_E_L_E_T_ = ' ' "
+    cQry += "   LEFT JOIN (SELECT C9_PEDIDO, SUM(C9_QTDLIB) AS QTD, SUM(C9_QTDLIB * C9_PRCVEN) AS VALOR, "
+    cQry += "                     SUM(C9_QTDLIB * COALESCE(B1_PESBRU, 0)) AS PESO, "
+    cQry += "                     MAX(C9_NFISCAL) AS NOTA, MAX(C9_SERIENF) AS SERIE "
+    cQry += "                FROM " + RetSqlName("SC9") + " SC9 "
+    cQry += "                LEFT JOIN " + RetSqlName("SB1") + " B1 "
+    cQry += "                       ON B1.B1_FILIAL = '" + xFilial("SB1") + "' AND B1.B1_COD = SC9.C9_PRODUTO "
+    cQry += "                      AND B1.D_E_L_E_T_ = ' ' "
+    cQry += "               WHERE SC9.C9_FILIAL = '" + xFilial("SC9") + "' AND SC9.C9_CARGA = '" + cCarga + "' "
+    cQry += "                 AND SC9.C9_SEQCAR = '" + cSeq + "' AND SC9.D_E_L_E_T_ = ' ' "
+    cQry += "               GROUP BY C9_PEDIDO) C9 "
+    cQry += "          ON C9.C9_PEDIDO = DAI.DAI_PEDIDO "
+    cQry += "  WHERE DAI.DAI_FILIAL = '" + xFilial("DAI") + "' AND DAI.DAI_COD = '" + cCarga + "' "
+    cQry += "    AND DAI.DAI_SEQCAR = '" + cSeq + "' "
+    cQry += "    AND DAI.D_E_L_E_T_ = ' ' ) X "
+    cQry += "   LEFT JOIN " + RetSqlName("SF2") + " F2 "
+    cQry += "          ON F2.F2_FILIAL = '" + xFilial("SF2") + "' AND F2.F2_DOC = X.NOTA AND F2.F2_SERIE = X.SERIE "
+    cQry += "         AND F2.F2_CLIENTE = X.CLIENTE AND F2.F2_LOJA = X.LOJA AND F2.D_E_L_E_T_ = ' ' "
+    cQry += "  ORDER BY X.SEQ, X.PEDIDO "
+    cAlias := ZAbreQry(cQry)
+
+    While !(cAlias)->(Eof())
+
+        Do Case
+            Case (cAlias)->TPFRETE == "C" ; cFrete := "CIF"
+            Case (cAlias)->TPFRETE == "F" ; cFrete := "FOB"
+            Case (cAlias)->TPFRETE == "T" ; cFrete := "Terceiros"
+            Case (cAlias)->TPFRETE == "S" ; cFrete := "Sem frete"
+            OtherWise                     ; cFrete := AllTrim((cAlias)->TPFRETE)
+        EndCase
+
+        aAdd(aPed, { (cAlias)->SEQ, (cAlias)->PEDIDO, (cAlias)->CLIENTE, (cAlias)->LOJA, AllTrim((cAlias)->NREDUZ), ;
+                     AllTrim((cAlias)->MUN) + "/" + (cAlias)->EST, ;
+                     AllTrim((cAlias)->VEND) + " " + AllTrim((cAlias)->NOMVEN), ;
+                     AllTrim((cAlias)->CONDPAG) + " " + AllTrim((cAlias)->DESCPAG), ;
+                     cFrete, (cAlias)->QTD, (cAlias)->PESO, (cAlias)->VALOR, ;
+                     IIf(Empty((cAlias)->NOTA), "", AllTrim((cAlias)->NOTA) + "/" + AllTrim((cAlias)->SERIE)), ;
+                     IIf(Empty((cAlias)->NOTA), "Nao faturado", ZDescFimp((cAlias)->FIMP)), ;
+                     (cAlias)->FIMP })
+        (cAlias)->(DbSkip())
+    EndDo
+    (cAlias)->(DbCloseArea())
+
+Return aPed
+
+//==================================================================
+// MONITOR (situacao das notas da carga no TSS / Sefaz)
+//==================================================================
+
+// Botao "Monitor": notas da carga posicionada, com o retorno da Sefaz
+User Function ZPFMON()
+
+    Local cCarga := (cAlsTmp)->TR_CARGA
+    Local cSeq   := (cAlsTmp)->TR_SEQCAR
+    Local aNfs   := {}
+    Local oDlg   := Nil
+    Local oLbx   := Nil
+    Local cCab   := ""
+
+    If Empty(cCarga)
+        MsgInfo("Posicione em uma carga (clique na linha) e tente de novo.", "Monitor")
+        Return
+    EndIf
+
+    If (cAlsTmp)->TR_QTDNF == 0
+        MsgInfo("A carga " + AllTrim(cCarga) + " ainda nao foi faturada.", "Monitor")
+        Return
+    EndIf
+
+    FWMsgRun(, {|| aNfs := ZMonCarga(cCarga, cSeq) }, "Aguarde", "Consultando a situacao das notas no TSS...")
+
+    If Empty(aNfs)
+        MsgInfo("Nenhuma nota encontrada na carga " + AllTrim(cCarga) + ".", "Monitor")
+        Return
+    EndIf
+
+    cCab := "Carga " + AllTrim(cCarga) + IIf(Empty(cSeq), "", " / seq. " + AllTrim(cSeq)) + ;
+            "   -   " + cValToChar(Len(aNfs)) + " nota(s)"
+
+    DEFINE MSDIALOG oDlg TITLE "Monitor das notas da carga" FROM 0, 0 TO 460, 1150 PIXEL
+
+    @ 005, 005 SAY cCab SIZE 560, 10 OF oDlg PIXEL
+
+    @ 018, 005 LISTBOX oLbx FIELDS HEADER "Nota", "Serie", "Cliente", "Nome", "Situacao no Protheus", ;
+               "Cod. Sefaz", "Mensagem da Sefaz", "Protocolo", "Recomendacao" ;
+               SIZE 565, 180 OF oDlg PIXEL
+
+    oLbx:SetArray(aNfs)
+    oLbx:bLine := {|| { aNfs[oLbx:nAt,1], aNfs[oLbx:nAt,2], aNfs[oLbx:nAt,3], aNfs[oLbx:nAt,4], aNfs[oLbx:nAt,5], ;
+                        aNfs[oLbx:nAt,6], aNfs[oLbx:nAt,7], aNfs[oLbx:nAt,8], aNfs[oLbx:nAt,9] } }
+
+    @ 208, 460 BUTTON "Atualizar" SIZE 50, 13 OF oDlg PIXEL ;
+               ACTION (FWMsgRun(, {|| aNfs := ZMonCarga(cCarga, cSeq) }, "Aguarde", "Consultando..."), ;
+                       oLbx:SetArray(aNfs), oLbx:Refresh())
+    @ 208, 520 BUTTON "Fechar"    SIZE 50, 13 OF oDlg PIXEL ACTION oDlg:End()
+
+    ACTIVATE MSDIALOG oDlg CENTERED
+
+    // A situacao pode ter mudado: atualiza a cor das cargas
+    U_ZPFATU()
+
+Return
+
+//------------------------------------------------------------------
+// Notas da carga com o ultimo retorno da Sefaz guardado no TSS (MonitorFaixa,
+// a mesma consulta que o danfeii usa).
+// Linha: {nota, serie, cliente, nome, situacao Protheus, cod. Sefaz,
+//         mensagem Sefaz, protocolo, recomendacao}
+Static Function ZMonCarga(cCarga, cSeq)
+
+    Local aNfs    := {}
+    Local cAlias  := ""
+    Local cQry    := ""
+    Local cIdEnt  := ""
+    Local cUrlTss := AllTrim(SuperGetMV("MV_SPEDURL", .F., ""))
+    Local oWs     := Nil
+    Local aMon    := {}
+    Local nI
+
+    cQry := " SELECT F2.F2_DOC, F2.F2_SERIE, F2.F2_CLIENTE, F2.F2_LOJA, F2.F2_FIMP, "
+    cQry += "        COALESCE(A1.A1_NREDUZ, ' ') AS NREDUZ "
+    cQry += "   FROM " + RetSqlName("SF2") + " F2 "
+    cQry += "   LEFT JOIN " + RetSqlName("SA1") + " A1 "
+    cQry += "          ON A1.A1_FILIAL = '" + xFilial("SA1") + "' AND A1.A1_COD = F2.F2_CLIENTE "
+    cQry += "         AND A1.A1_LOJA = F2.F2_LOJA AND A1.D_E_L_E_T_ = ' ' "
+    cQry += "  WHERE F2.F2_FILIAL = '" + xFilial("SF2") + "' AND F2.F2_CARGA = '" + cCarga + "' "
+    cQry += "    AND F2.F2_SEQCAR = '" + cSeq + "' AND F2.D_E_L_E_T_ = ' ' "
+    cQry += "  ORDER BY F2.F2_DOC "
+    cAlias := ZAbreQry(cQry)
+
+    While !(cAlias)->(Eof())
+        aAdd(aNfs, { (cAlias)->F2_DOC, (cAlias)->F2_SERIE, (cAlias)->F2_CLIENTE + "/" + (cAlias)->F2_LOJA, ;
+                     AllTrim((cAlias)->NREDUZ), ZDescFimp((cAlias)->F2_FIMP), "", "", "", "" })
+        (cAlias)->(DbSkip())
+    EndDo
+    (cAlias)->(DbCloseArea())
+
+    If Empty(aNfs)
+        Return aNfs
+    EndIf
+
+    If !FindFunction("RetIdEnti") .Or. Empty(cUrlTss)
+        aEval(aNfs, {|x| x[7] := "TSS nao configurado (MV_SPEDURL / RetIdEnti)"})
+        Return aNfs
+    EndIf
+    cIdEnt := RetIdEnti()
+
+    oWs := WSNFeSBRA():New()
+    oWs:cUSERTOKEN := "TOTVS"
+    oWs:cID_ENT    := cIdEnt
+    oWs:_URL       := cUrlTss + "/NFeSBRA.apw"
+
+    For nI := 1 To Len(aNfs)
+        aMon := ZMonNota(oWs, aNfs[nI,2] + aNfs[nI,1])   // mesma chave usada pela SPEDNFE
+        aNfs[nI,6] := aMon[1]
+        aNfs[nI,7] := aMon[2]
+        aNfs[nI,8] := aMon[3]
+        aNfs[nI,9] := aMon[4]
+    Next nI
+
+Return aNfs
+
+//------------------------------------------------------------------
+// Ultimo retorno de uma nota no TSS: {cod. Sefaz, mensagem, protocolo, recomendacao}
+Static Function ZMonNota(oWs, cId)
+
+    Local aRet  := {"", "", "", ""}
+    Local aLote := {}
+    Local oNf   := Nil
+    Local bErro := ErrorBlock({|e| Break(e)})
+
+    Begin Sequence
+        oWs:cIdInicial := cId
+        oWs:cIdFinal   := cId
+
+        If !oWs:MONITORFAIXA()
+            aRet[2] := "Falha na consulta ao TSS: " + AllTrim(GetWSCError())
+            Break
+        EndIf
+
+        If Empty(oWs:oWsMonitorFaixaResult:OWSMONITORNFE)
+            aRet[2] := "Nota nao encontrada no TSS"
+            Break
+        EndIf
+
+        oNf     := oWs:oWsMonitorFaixaResult:OWSMONITORNFE[1]
+        aRet[3] := ZWsProp(oNf, "CPROTOCOLO")
+        aRet[4] := ZWsProp(oNf, "CRECOMENDACAO")
+
+        aLote := oNf:OWSERRO:OWSLOTENFE
+        If !Empty(aLote)
+            aRet[1] := ZWsProp(aTail(aLote), "CCODRETNFE")
+            aRet[2] := ZWsProp(aTail(aLote), "CMSGRETNFE")
+        EndIf
+    Recover
+        If Empty(aRet[2])
+            aRet[2] := "Retorno do TSS em formato inesperado"
+        EndIf
+    End Sequence
+
+    ErrorBlock(bErro)
+
+Return aRet
+
+// Le uma propriedade de um objeto do WebService sem derrubar a rotina se ela
+// nao existir nesta versao do TSS
+Static Function ZWsProp(oObj, cProp)
+
+    Local xRet  := ""
+    Local bErro := ErrorBlock({|e| Break(e)})
+
+    Begin Sequence
+        xRet := Eval(&("{|o| o:" + cProp + "}"), oObj)
+    Recover
+        xRet := ""
+    End Sequence
+
+    ErrorBlock(bErro)
+
+Return IIf(ValType(xRet) == "C", AllTrim(xRet), "")
+
+//==================================================================
+// PESQUISAR PEDIDO
+//==================================================================
+
 // Botao "Pesquisar pedido": abre a tela padrao de visualizacao do pedido de
-// venda (MATA410: itens, observacoes, cliente, vendedor, mensagem da nota...)
-// e, na volta, posiciona o painel na carga do pedido, se estiver na lista.
+// venda e, na volta, posiciona o painel na carga do pedido, se estiver na lista.
 User Function ZPFPED()
 
-    Local cPed    := ""
-    Local cAlias  := ""
-    Local cCarga  := ""
-    Local cFunAnt := FunName()
-    Local aArea   := GetArea()
+    Local cPed   := ""
+    Local cAlias := ""
+    Local cCarga := ""
 
     cPed := AllTrim(FWInputBox("Numero do pedido de venda", ""))
     If Empty(cPed)
@@ -620,18 +1000,9 @@ User Function ZPFPED()
     EndIf
     cPed := PadL(cPed, TamSX3("C5_NUM")[1], "0")
 
-    SC5->(DbSetOrder(1))
-    If !SC5->(DbSeek(xFilial("SC5") + cPed))
-        MsgInfo("Pedido " + cPed + " nao encontrado.", "Pesquisar pedido")
-        RestArea(aArea)
+    If !ZVisPed(cPed)
         Return
     EndIf
-
-    // Visualizacao padrao do pedido posicionado (somente leitura)
-    DbSelectArea("SC5")
-    SetFunName("MATA410")
-    MatA410(Nil, Nil, Nil, Nil, "A410Visual")
-    SetFunName(cFunAnt)
 
     // Carga do pedido (primeira encontrada na liberacao)
     cAlias := ZAbreQry(" SELECT MAX(C9_CARGA + C9_SEQCAR) AS CARGA FROM " + RetSqlName("SC9") + ;
@@ -642,37 +1013,148 @@ User Function ZPFPED()
     EndIf
     (cAlias)->(DbCloseArea())
 
-    RestArea(aArea)
-
     If !Empty(cCarga)
         (cAlsTmp)->(DbSetOrder(1))
         If (cAlsTmp)->(DbSeek(cCarga))
             oMark:Refresh()
         Else
             (cAlsTmp)->(DbGoTop())
-            MsgInfo("A carga " + AllTrim(Left(cCarga, TamSX3("DAK_COD")[1])) + " deste pedido nao esta na lista (fora do periodo do painel).", "Pesquisar pedido")
+            MsgInfo("A carga " + AllTrim(Left(cCarga, TamSX3("DAK_COD")[1])) + " deste pedido nao esta na lista (fora do filtro do painel).", "Pesquisar pedido")
         EndIf
     EndIf
 
 Return
 
 //------------------------------------------------------------------
-// Sessao separada (StartJob) que gera XML, DANFE, boletos e romaneio.
-// Retorna texto: uma linha "#OK#<carga+seq>" para cada carga gerada;
-// as demais linhas sao mensagens para o resumo da tela.
-// Se der erro no meio, o que ja foi gerado e a descricao do erro voltam
-// para a tela (nao e preciso procurar no console.log).
-User Function ZPFJOB(cEmp, cFil, cParam, cExec, cUser, cOpc, cBolRecs)
+// Visualizacao padrao do pedido de venda (MATA410, somente leitura).
+// Usada pelo "Pesquisar pedido" e pelo "Visualizar carga".
+Static Function ZVisPed(cPed)
 
-    Local aOk   := {}
+    Local cFunAnt := FunName()
+    Local aArea   := GetArea()
+
+    SC5->(DbSetOrder(1))
+    If !SC5->(DbSeek(xFilial("SC5") + cPed))
+        MsgInfo("Pedido " + AllTrim(cPed) + " nao encontrado.", "Pedido de venda")
+        RestArea(aArea)
+        Return .F.
+    EndIf
+
+    DbSelectArea("SC5")
+    SetFunName("MATA410")
+    MatA410(Nil, Nil, Nil, Nil, "A410Visual")
+    SetFunName(cFunAnt)
+
+    RestArea(aArea)
+
+Return .T.
+
+//==================================================================
+// GERACAO EM SEGUNDO PLANO (tela)
+//==================================================================
+
+// SmartClient pelo navegador? (5 = SmartClient HTML; o nome da lib contem
+// "HTML" ate no SmartClient instalado, entao nao serve para isso)
+Static Function ZEhHtml()
+
+    Local cLib := ""
+
+Return GetRemoteType(@cLib) == 5
+
+// Escolha da pasta de destino. Pelo navegador nao ha escolha de pasta: cada
+// arquivo vira um download. Retorna .F. se o usuario cancelar.
+Static Function ZPasta(lHtml, cLocal)
+
+    If lHtml
+        Return .T.
+    EndIf
+
+    // 16 = GETF_LOCALHARD, 128 = GETF_RETDIRECTORY
+    cLocal := cGetFile("", "Pasta para salvar os documentos", 0, "C:\", .F., 16 + 128, .T.)
+    If Empty(cLocal)
+        MsgInfo("Nenhuma pasta selecionada. Nada foi gerado.", "Atencao")
+        Return .F.
+    EndIf
+    If Right(cLocal, 1) <> "\"
+        cLocal += "\"
+    EndIf
+
+Return .T.
+
+// Pasta de trabalho no servidor, uma por geracao
+Static Function ZDirExec()
+
+    Local cBase := "\spool\fatcarga\"
+    Local cExec := cBase + AllTrim(RetCodUsr()) + "_" + DToS(Date()) + "_" + StrTran(Time(), ":", "") + "\"
+
+    ZMkDir(cBase)
+    ZMkDir(cExec)
+
+Return cExec
+
+// Roda a geracao na outra sessao e devolve as mensagens do resumo
+Static Function ZRodaJob(cModo, cParam, cExec, cBolRecs, lXml, cMsg)
+
+    Local cRet  := ""
+    Local aLog  := {}
+    Local aLin  := {}
+    Local nI
+
+    FWMsgRun(, {|| cRet := StartJob("U_ZPFJOB", GetEnvServer(), .T., cEmpAnt, cFilAnt, cModo, cParam, cExec, ;
+                                    RetCodUsr(), cBolRecs, lXml) }, "Aguarde", cMsg)
+
+    If ValType(cRet) <> "C" .Or. Empty(cRet)
+        aAdd(aLog, "A geracao em segundo plano nao retornou resultado. Verifique o console.log do servidor.")
+    Else
+        aLin := StrTokArr2(cRet, CRLF, .F.)
+        For nI := 1 To Len(aLin)
+            aAdd(aLog, aLin[nI])
+        Next nI
+    EndIf
+
+Return aLog
+
+// Copia os arquivos gerados para a maquina do usuario e limpa o servidor
+Static Function ZFinaliza(cExec, lHtml, cLocal, aLog)
+
+    Local aFiles := {}
+
+    ZListaArq(cExec, @aFiles)
+    If !Empty(aFiles)
+        ZEntrega(aFiles, lHtml, cLocal)
+    EndIf
+    aEval(aFiles, {|x| FErase(x)})
+    DirRemove(cExec)
+
+Return
+
+//==================================================================
+// GERACAO EM SEGUNDO PLANO (sessao do servidor, sem tela)
+//==================================================================
+
+//------------------------------------------------------------------
+// Sessao separada (StartJob). cModo:
+//   CARGA: XML, DANFE, boletos e romaneio das cargas de cParam
+//   DANFE: DANFE (e XML, se lXml) das notas de cParam
+// Retorna texto com as mensagens do resumo, uma por linha. Se der erro no
+// meio, a descricao do erro tambem volta para a tela.
+User Function ZPFJOB(cEmp, cFil, cModo, cParam, cExec, cUser, cBolRecs, lXml)
+
     Local aLog  := {}
     Local cRet  := ""
     Local oErro := Nil
     Local bErro := ErrorBlock({|oErr| oErro := oErr, Break(oErr)})
 
-    Default cUser := ""
-    Default cOpc     := "SSSS"
+    // Variaveis que o U_DANFEProc (danfeii.prw) espera encontrar. As perguntas
+    // do grupo NFSIGW (MV_PAR01 a 08) sao preenchidas a cada nota no ZDanfeAdd.
+    Private nConsNeg := 0.4
+    Private nConsTex := 0.5
+    Private oRetNF   := Nil
+    Private MV_PAR01, MV_PAR02, MV_PAR03, MV_PAR04, MV_PAR05, MV_PAR06, MV_PAR07, MV_PAR08
+
+    Default cUser    := ""
     Default cBolRecs := ""
+    Default lXml     := .T.
 
     RpcSetType(3)                    // nao consome licenca
     If !RpcSetEnv(cEmp, cFil, , , "OMS")
@@ -681,7 +1163,11 @@ User Function ZPFJOB(cEmp, cFil, cParam, cExec, cUser, cOpc, cBolRecs)
     EndIf
 
     Begin Sequence
-        ZGerar(cParam, cExec, cUser, cOpc, cBolRecs, @aOk, @aLog)
+        If cModo == "DANFE"
+            ZGerarDanfe(cParam, cExec, lXml, @aLog)
+        Else
+            ZGerar(cParam, cExec, cUser, cBolRecs, @aLog)
+        EndIf
     Recover
         aAdd(aLog, "ERRO durante a geracao: " + IIf(oErro <> Nil, AllTrim(oErro:Description), "motivo nao identificado") + ;
                    ". Os documentos podem estar incompletos (pilha do erro no console.log do servidor).")
@@ -693,14 +1179,13 @@ User Function ZPFJOB(cEmp, cFil, cParam, cExec, cUser, cOpc, cBolRecs)
     ErrorBlock(bErro)
     RpcClearEnv()
 
-    aEval(aOk , {|x| cRet += "#OK#" + x + CRLF})
     aEval(aLog, {|x| cRet += x + CRLF})
 
 Return cRet
 
 //------------------------------------------------------------------
-// Roda dentro da sessao do ZPFJOB (sem tela)
-Static Function ZGerar(cParam, cExec, cUser, cOpc, cBolRecs, aOk, aLog)
+// Geracao por carga (sem tela)
+Static Function ZGerar(cParam, cExec, cUser, cBolRecs, aLog)
 
     Local cStamp   := DToS(Date()) + "_" + StrTran(Time(), ":", "")
     Local nTamCod  := TamSX3("DAK_COD")[1]
@@ -715,13 +1200,6 @@ Static Function ZGerar(cParam, cExec, cUser, cOpc, cBolRecs, aOk, aLog)
     Local cNF      := ""
     Local nI
 
-    // Variaveis que o U_DANFEProc (danfeii.prw) espera encontrar. As perguntas
-    // do grupo NFSIGW (MV_PAR01 a 08) sao preenchidas a cada nota no ZDanfeAdd.
-    Private nConsNeg := 0.4
-    Private nConsTex := 0.5
-    Private oRetNF   := Nil
-    Private MV_PAR01, MV_PAR02, MV_PAR03, MV_PAR04, MV_PAR05, MV_PAR06, MV_PAR07, MV_PAR08
-
     If !FindFunction("RetIdEnti")
         aAdd(aLog, "Funcao RetIdEnti nao encontrada no RPO. Verificar com a TI.")
         Return
@@ -729,19 +1207,15 @@ Static Function ZGerar(cParam, cExec, cUser, cOpc, cBolRecs, aOk, aLog)
     cIdEnt := RetIdEnti()
 
     // Um unico PDF com os DANFEs de todas as notas desta geracao
-    If SubStr(cOpc, 2, 1) <> "S"
-        // DANFE desligado (teste)
-    ElseIf ExistBlock("DANFEProc")
+    If ExistBlock("DANFEProc")
         oDanfe := ZNovoPdf("DANFES_" + cStamp, cExec, 78, 60)
     Else
         aAdd(aLog, "U_DANFEProc nao encontrado no RPO - DANFEs nao gerados.")
     EndIf
 
     For nI := 1 To Len(aTok)
-        If ZGeraCarga(Left(aTok[nI], nTamCod), SubStr(aTok[nI], nTamCod + 1), cExec, cIdEnt, cUrlTss, ;
-                      @aLog, oDanfe, @nDanfes, cOpc)
-            aAdd(aOk, aTok[nI])
-        EndIf
+        ZGeraCarga(Left(aTok[nI], nTamCod), SubStr(aTok[nI], nTamCod + 1), cExec, cIdEnt, cUrlTss, ;
+                   @aLog, oDanfe, @nDanfes)
     Next nI
 
     // Fecha o PDF de DANFEs
@@ -773,8 +1247,69 @@ Static Function ZGerar(cParam, cExec, cUser, cOpc, cBolRecs, aOk, aLog)
 Return
 
 //------------------------------------------------------------------
+// Geracao de DANFE avulso (sem tela). cParam: itens "doc + serie + chave"
+// separados por "|", com doc e serie no tamanho do dicionario.
+// Sai um PDF "DANFE - NFs <notas>.pdf" e, se lXml, um XML por nota.
+Static Function ZGerarDanfe(cParam, cExec, lXml, aLog)
+
+    Local cStamp  := DToS(Date()) + "_" + StrTran(Time(), ":", "")
+    Local nTamDoc := TamSX3("F2_DOC")[1]
+    Local nTamSer := TamSX3("F2_SERIE")[1]
+    Local aTok    := StrTokArr(cParam, "|")
+    Local cIdEnt  := ""
+    Local cUrlTss := AllTrim(SuperGetMV("MV_SPEDURL", .F., ""))
+    Local cTmp    := "dnftmp_" + cStamp
+    Local oDanfe  := Nil
+    Local aNFs    := {}
+    Local cDoc    := ""
+    Local cSer    := ""
+    Local cChave  := ""
+    Local nI
+
+    If !FindFunction("RetIdEnti")
+        aAdd(aLog, "Funcao RetIdEnti nao encontrada no RPO. Verificar com a TI.")
+        Return
+    EndIf
+    cIdEnt := RetIdEnti()
+
+    If !ExistBlock("DANFEProc")
+        aAdd(aLog, "U_DANFEProc nao encontrado no RPO - DANFE nao gerado.")
+        Return
+    EndIf
+
+    oDanfe := ZNovoPdf(cTmp, cExec, 78, 60)
+
+    For nI := 1 To Len(aTok)
+        cDoc   := Left(aTok[nI], nTamDoc)
+        cSer   := SubStr(aTok[nI], nTamDoc + 1, nTamSer)
+        cChave := SubStr(aTok[nI], nTamDoc + nTamSer + 1)
+
+        If ZDanfeAdd(@oDanfe, cDoc, cSer, cIdEnt)
+            aAdd(aNFs, cValToChar(Val(cDoc)))
+        Else
+            aAdd(aLog, "DANFE nao gerado - nota " + AllTrim(cDoc))
+        EndIf
+
+        If lXml .And. !ZGeraXml(cDoc, cSer, cChave, cIdEnt, cUrlTss, cExec)
+            aAdd(aLog, "Falha no XML da nota " + AllTrim(cDoc))
+        EndIf
+    Next nI
+
+    If !Empty(aNFs)
+        oDanfe:Print()
+    EndIf
+    FreeObj(oDanfe)
+    oDanfe := Nil
+
+    If !Empty(aNFs)
+        ZRenomeia(cExec, cTmp, "DANFE - NFs " + ZListaNFs(aNFs) + ".pdf", cValToChar(Len(aNFs)) + " DANFE(s)", @aLog)
+    EndIf
+
+Return
+
+//------------------------------------------------------------------
 // Objeto de impressao em PDF gravado no servidor, sem tela e sem visualizar.
-// Usado para o PDF unico de DANFEs e para o PDF unico de boletos.
+// Usado para os PDFs de DANFEs e de boletos.
 Static Function ZNovoPdf(cArq, cDir, nResol, nMargem)
 
     Local oPdf := Nil
@@ -796,11 +1331,9 @@ Return oPdf
 // Gera os documentos de uma carga. Retorna .T. se gerou tudo.
 //  - XML: um arquivo por nota
 //  - DANFE: paginas adicionadas ao PDF unico (oDanfe)
-//  - Romaneio + conferencia: um PDF por carga
-Static Function ZGeraCarga(cCarga, cSeq, cDir, cIdEnt, cUrlTss, aLog, oDanfe, nDanfes, cOpc)
+//  - Conferencia + romaneio: um PDF por carga
+Static Function ZGeraCarga(cCarga, cSeq, cDir, cIdEnt, cUrlTss, aLog, oDanfe, nDanfes)
 
-    Local lXml   := SubStr(cOpc, 1, 1) == "S"
-    Local lRoman := SubStr(cOpc, 4, 1) == "S"
     Local cAlias := ""
     Local cQry   := ""
     Local aNotas := {}             // {nota, serie, cliente, loja, chave}
@@ -834,14 +1367,14 @@ Static Function ZGeraCarga(cCarga, cSeq, cDir, cIdEnt, cUrlTss, aLog, oDanfe, nD
     EndIf
 
     If nPend > 0
-        aAdd(aLog, cTxt + cValToChar(nPend) + " nota(s) ainda nao autorizada(s) - carga ignorada. Use 'Atualizar' e tente de novo.")
+        aAdd(aLog, cTxt + cValToChar(nPend) + " nota(s) ainda nao autorizada(s) - carga ignorada. Veja o Monitor.")
         Return .F.
     EndIf
 
     For nI := 1 To Len(aNotas)
 
         // XML (direto do TSS)
-        If lXml .And. !ZGeraXml(aNotas[nI,1], aNotas[nI,2], aNotas[nI,5], cIdEnt, cUrlTss, cDir)
+        If !ZGeraXml(aNotas[nI,1], aNotas[nI,2], aNotas[nI,5], cIdEnt, cUrlTss, cDir)
             aAdd(aLog, cTxt + "falha no XML da nota " + AllTrim(aNotas[nI,1]))
             lOk := .F.
         EndIf
@@ -858,8 +1391,8 @@ Static Function ZGeraCarga(cCarga, cSeq, cDir, cIdEnt, cUrlTss, aLog, oDanfe, nD
 
     Next nI
 
-    // Romaneio + conferencia de carga (SIROMS02)
-    If lRoman .And. !U_TSOMS03G(cCarga, cSeq, cDir, .T.)
+    // Conferencia de carga (SIROMS02) + romaneio
+    If !U_TSOMS03G(cCarga, cSeq, cDir, .T.)
         aAdd(aLog, cTxt + "romaneio nao gerado.")
         lOk := .F.
     EndIf
@@ -925,8 +1458,8 @@ Static Function ZGeraXml(cNota, cSerie, cChave, cIdEnt, cUrlTss, cDir)
 Return MemoWrite(cDir + cChave + "-procNFe.xml", cProc)
 
 //------------------------------------------------------------------
-// Acrescenta o DANFE (retrato) de uma nota ao PDF unico, usando o U_DANFEProc
-// do danfeii.prw. O Print() e feito no ZGerar, depois da ultima nota.
+// Acrescenta o DANFE (retrato) de uma nota ao PDF, usando o U_DANFEProc do
+// danfeii.prw. O Print() e feito por quem criou o PDF, depois da ultima nota.
 // Chamamos o DANFEProc direto (e nao o U_PrtNfeSef) porque o PrtNfeSef executa
 // Pergunte("NFSIGW"), que abre tela ou usa os ultimos valores salvos do usuario.
 Static Function ZDanfeAdd(oDanfe, cNota, cSerie, cIdEnt)
@@ -953,26 +1486,14 @@ Static Function ZGeraBoletos(aBolRecs, aBolNFs, cDir, cStamp, cUser, aLog)
 
     Local oBol    := Nil
     Local cTmp    := "boltmp_" + cStamp
-    Local cNome   := ""
-    Local cLista  := ""
     Local aCfg    := {ZP_BOL_BANCO, ZP_BOL_AGENCIA, ZP_BOL_CONTA, ZP_BOL_SUBCTA, ZP_BOL_CART, ;
                       ZP_BOL_LOGO, ZP_BOL_MULTA, ZP_BOL_JUROS, cUser}
-    Local aArq    := {}
     Local nQtd    := 0
 
     If !ExistBlock("FXBOL002A")
         aAdd(aLog, "Boletos: U_FXBOL002A nao encontrado no RPO (compilar o FXBOL002.prw).")
         Return
     EndIf
-
-    // Nome do arquivo com os numeros das notas sem zeros a esquerda. Muitas
-    // notas estourariam o limite de caminho do Windows: nesse caso usa a
-    // primeira e a ultima nota e a quantidade.
-    aEval(aBolNFs, {|x| cLista += IIf(Empty(cLista), "", ", ") + x})
-    If Len(cLista) > 150
-        cLista := aBolNFs[1] + " a " + aTail(aBolNFs) + " (" + cValToChar(Len(aBolNFs)) + " notas)"
-    EndIf
-    cNome := "BOLETOS - NFs " + cLista + ".pdf"
 
     oBol := ZNovoPdf(cTmp, cDir, 72, 10)
     nQtd := U_FXBOL002A(oBol, aBolRecs, aCfg, @aLog)
@@ -986,14 +1507,35 @@ Static Function ZGeraBoletos(aBolRecs, aBolNFs, cDir, cStamp, cUser, aLog)
     oBol:Print()
     FreeObj(oBol)
 
-    // O PDF sai com o nome temporario; renomeia para o nome final
-    aArq := Directory(cDir + cTmp + "*.pdf")
+    ZRenomeia(cDir, cTmp, "BOLETOS - NFs " + ZListaNFs(aBolNFs) + ".pdf", cValToChar(nQtd) + " boleto(s)", @aLog)
+
+Return
+
+//------------------------------------------------------------------
+// Numeros das notas para o nome do arquivo. Muitas notas estourariam o
+// limite de caminho do Windows: nesse caso usa a primeira, a ultima e a quantidade.
+Static Function ZListaNFs(aNFs)
+
+    Local cLista := ""
+
+    aEval(aNFs, {|x| cLista += IIf(Empty(cLista), "", ", ") + x})
+    If Len(cLista) > 150
+        cLista := aNFs[1] + " a " + aTail(aNFs) + " (" + cValToChar(Len(aNFs)) + " notas)"
+    EndIf
+
+Return cLista
+
+// O PDF sai com o nome temporario; renomeia para o nome final
+Static Function ZRenomeia(cDir, cTmp, cNome, cQtd, aLog)
+
+    Local aArq := Directory(cDir + cTmp + "*.pdf")
+
     If Empty(aArq)
-        aAdd(aLog, "Boletos: arquivo PDF nao encontrado apos a impressao.")
+        aAdd(aLog, cQtd + " gerado(s), mas o arquivo PDF nao foi encontrado apos a impressao.")
     ElseIf FRename(cDir + aArq[1,1], cDir + cNome) == 0
-        aAdd(aLog, "Boletos: " + cValToChar(nQtd) + " boleto(s) em '" + cNome + "'.")
+        aAdd(aLog, cQtd + " em '" + cNome + "'.")
     Else
-        aAdd(aLog, "Boletos: " + cValToChar(nQtd) + " boleto(s) gerados, mas nao foi possivel renomear o arquivo.")
+        aAdd(aLog, cQtd + " gerado(s), mas nao foi possivel renomear o arquivo.")
     EndIf
 
 Return
@@ -1045,6 +1587,19 @@ Static Function ZListaArq(cDir, aFiles)
 
 Return
 
+//------------------------------------------------------------------
+// Descricao da situacao da nota (F2_FIMP)
+Static Function ZDescFimp(cFimp)
+
+    Do Case
+        Case cFimp == "S" ; Return "Autorizada"
+        Case cFimp == "T" ; Return "Transmitida - aguardando retorno"
+        Case cFimp == "N" ; Return "Rejeitada / nao autorizada"
+        Case cFimp == "D" ; Return "Denegada"
+    EndCase
+
+Return "Nao transmitida"
+
 Static Function ZMkDir(cDir)
     If !ExistDir(cDir)
         MakeDir(cDir)
@@ -1057,7 +1612,7 @@ Static Function ZShowLog(aLog)
 
     aEval(aLog, {|x| cMsg += x + CRLF})
     If !Empty(cMsg)
-        MsgInfo(cMsg, "Resumo da geracao")
+        MsgInfo(cMsg, "Resumo")
     EndIf
 
 Return
